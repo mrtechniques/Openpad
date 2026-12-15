@@ -5,9 +5,10 @@ import type { Server as SocketIOServer, Socket } from 'socket.io';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import type { EditorMode, PadMetadata } from '../shared/types.ts';
+import type { EditorMode, PadMetadata, SessionRole } from '../shared/types.ts';
 import type { OpenPadDatabase, PadRecord, SnapshotRecord } from './db.ts';
 import {
+  SESSION_COOKIE_NAME,
   accessCookieName,
   hashToken,
   isValidSlug,
@@ -20,6 +21,17 @@ import {
 const SYNC_FLUSH_DELAY_MS = 450;
 const AUTO_SNAPSHOT_INTERVAL_MS = 20_000;
 const ROOM_IDLE_EVICT_MS = 10_000;
+
+export interface ResolvedPadAccess {
+  hasAccess: boolean;
+  locked: boolean;
+  requiresSecretCode: boolean;
+  isOwner: boolean;
+  canEdit: boolean;
+  role: SessionRole;
+  accessMethod: 'OWNER_SESSION' | 'COLLAB_SESSION' | 'LINK' | 'NONE';
+  sessionId?: string;
+}
 
 function escapeHtml(str: string): string {
   return str
@@ -152,13 +164,22 @@ function cloneXmlNode(src: Y.XmlElement | Y.XmlText): Y.XmlElement | Y.XmlText {
   return el;
 }
 
+interface SocketPeerMeta {
+  socket: Socket;
+  isOwner: boolean;
+  canEdit: boolean;
+  accessMethod: ResolvedPadAccess['accessMethod'];
+  awarenessClientIds: Set<number>;
+}
+
 interface ActiveRoom {
   padId: string;
   slug: string;
   editorMode: EditorMode;
+  autoSaveEnabled: boolean;
   doc: Y.Doc;
   awareness: awarenessProtocol.Awareness;
-  sockets: Map<string, Set<number>>; // socketId -> Set<awarenessClientId>
+  sockets: Map<string, SocketPeerMeta>;
   pendingUpdates: Uint8Array[];
   flushTimer: NodeJS.Timeout | null;
   snapshotTimer: NodeJS.Timeout | null;
@@ -199,12 +220,17 @@ export class CollaborationManager {
           }
 
           const cookies = parseCookieHeader(socket.handshake.headers.cookie);
-          if (!this.canAccessPad(pad, cookies)) {
-            ack?.({ ok: false, error: 'Authorization required to access this pad.' });
+          const access = this.resolveAccess(pad, cookies);
+          if (!access.hasAccess) {
+            ack?.({
+              ok: false,
+              error: access.locked
+                ? 'Password required to access this pad.'
+                : 'Access denied. Valid secret code or link authorization required.',
+            });
             return;
           }
 
-          // Leave any prior pad room if socket switches pads
           if (joinedPadId && joinedPadId !== pad.id) {
             this.removeSocketFromRoom(joinedPadId, socket);
           }
@@ -213,9 +239,14 @@ export class CollaborationManager {
           joinedPadId = pad.id;
           socket.join(this.socketRoomName(pad.id));
 
-          if (!room.sockets.has(socket.id)) {
-            room.sockets.set(socket.id, new Set<number>());
-          }
+          room.sockets.set(socket.id, {
+            socket,
+            isOwner: access.isOwner,
+            canEdit: access.canEdit,
+            accessMethod: access.accessMethod,
+            awarenessClientIds: new Set<number>(),
+          });
+
           if (room.evictTimer) {
             clearTimeout(room.evictTimer);
             room.evictTimer = null;
@@ -239,6 +270,8 @@ export class CollaborationManager {
           ack?.({
             ok: true,
             pad: this.toSafeMetadata(pad),
+            isOwner: access.isOwner,
+            canEdit: access.canEdit,
             connectedUsers: room.sockets.size,
           });
         } catch (err) {
@@ -252,9 +285,24 @@ export class CollaborationManager {
         const room = this.rooms.get(joinedPadId);
         if (!room || room.destroyed) return;
 
+        const peer = room.sockets.get(socket.id);
+        if (!peer) return;
+
         try {
           const bytes = this.toUint8Array(rawMessage);
           if (!bytes || bytes.byteLength === 0 || bytes.byteLength > 1_000_000) return;
+
+          // Inspect sync message type (0=SyncStep1, 1=SyncStep2, 2=Update)
+          const peekDecoder = decoding.createDecoder(bytes);
+          const messageType = decoding.readVarUint(peekDecoder);
+
+          // Enforce read-only permissions at the WebSocket boundary
+          if ((messageType === syncProtocol.messageYjsSyncStep2 || messageType === syncProtocol.messageYjsUpdate) && !peer.canEdit) {
+            socket.emit('pad:permission-denied', {
+              error: 'Read-only access: editing is disabled for collaborators.',
+            });
+            return;
+          }
 
           const decoder = decoding.createDecoder(bytes);
           const encoder = encoding.createEncoder();
@@ -302,13 +350,19 @@ export class CollaborationManager {
     return `pad:${padId}`;
   }
 
-  private toSafeMetadata(pad: PadRecord): PadMetadata {
+  toSafeMetadata(pad: PadRecord): PadMetadata {
     return {
       id: pad.id,
       slug: pad.slug,
       title: pad.title,
       editorMode: pad.editorMode,
       visibility: pad.visibility,
+      collaborationEnabled: pad.collaborationEnabled,
+      linkAccessEnabled: pad.linkAccessEnabled,
+      allowEditing: pad.allowEditing,
+      autoSaveEnabled: pad.autoSaveEnabled,
+      hasCollaboratorCode: pad.hasCollaboratorCode,
+      hasPassword: pad.hasPassword,
       createdAt: pad.createdAt,
       updatedAt: pad.updatedAt,
       expiresAt: pad.expiresAt,
@@ -323,30 +377,132 @@ export class CollaborationManager {
     return null;
   }
 
-  canAccessPad(pad: PadRecord, cookies: Record<string, string>): boolean {
-    if (pad.visibility === 'PUBLIC' || pad.visibility === 'UNLISTED') {
-      return true;
+  resolveAccess(pad: PadRecord, cookies: Record<string, string>): ResolvedPadAccess {
+    // 1. Check active AnonymousSession cookie (op_sess)
+    const sessionToken = cookies[SESSION_COOKIE_NAME];
+    if (sessionToken) {
+      const session = this.db.getAnonymousSessionByTokenHash(hashToken(sessionToken));
+      if (session && session.padId === pad.id) {
+        if (session.role === 'OWNER') {
+          return {
+            hasAccess: true,
+            locked: false,
+            requiresSecretCode: false,
+            isOwner: true,
+            canEdit: true,
+            role: 'OWNER',
+            accessMethod: 'OWNER_SESSION',
+            sessionId: session.id,
+          };
+        }
+        // Collaborator session: respect server-side collaborationEnabled & allowEditing flags
+        if (!pad.collaborationEnabled) {
+          return {
+            hasAccess: false,
+            locked: false,
+            requiresSecretCode: true,
+            isOwner: false,
+            canEdit: false,
+            role: 'COLLABORATOR',
+            accessMethod: 'NONE',
+            sessionId: session.id,
+          };
+        }
+        return {
+          hasAccess: true,
+          locked: false,
+          requiresSecretCode: false,
+          isOwner: false,
+          canEdit: pad.allowEditing && session.canEdit,
+          role: 'COLLABORATOR',
+          accessMethod: 'COLLAB_SESSION',
+          sessionId: session.id,
+        };
+      }
     }
-    const ownerToken = cookies[ownerCookieName(pad.slug)];
-    if (ownerToken && safeEqualHash(hashToken(ownerToken), pad.ownerTokenHash)) {
-      return true;
-    }
-    const accessToken = cookies[accessCookieName(pad.slug)];
-    if (accessToken && this.db.hasValidAccessGrant(pad.id, hashToken(accessToken))) {
-      return true;
-    }
-    return false;
-  }
 
-  isOwner(pad: PadRecord, cookies: Record<string, string>): boolean {
+    // 2. Check legacy per-pad owner cookie if present (compat)
     const ownerToken = cookies[ownerCookieName(pad.slug)];
-    if (!ownerToken) return false;
-    return safeEqualHash(hashToken(ownerToken), pad.ownerTokenHash);
+    if (ownerToken && safeEqualHash(hashToken(ownerToken), pad.ownerCodeHash)) {
+      return {
+        hasAccess: true,
+        locked: false,
+        requiresSecretCode: false,
+        isOwner: true,
+        canEdit: true,
+        role: 'OWNER',
+        accessMethod: 'OWNER_SESSION',
+      };
+    }
+
+    // 3. Private pads ALWAYS require secret-code session authorization
+    if (pad.visibility === 'PRIVATE') {
+      return {
+        hasAccess: false,
+        locked: false,
+        requiresSecretCode: true,
+        isOwner: false,
+        canEdit: false,
+        role: 'COLLABORATOR',
+        accessMethod: 'NONE',
+      };
+    }
+
+    // 4. Link-based access must be enabled for Unlisted/Public/Password-Protected links
+    if (!pad.linkAccessEnabled || !pad.collaborationEnabled) {
+      return {
+        hasAccess: false,
+        locked: false,
+        requiresSecretCode: true,
+        isOwner: false,
+        canEdit: false,
+        role: 'COLLABORATOR',
+        accessMethod: 'NONE',
+      };
+    }
+
+    // 5. Password-protected pad via link requires Argon2id password grant cookie
+    if (pad.visibility === 'PASSWORD_PROTECTED') {
+      const accessToken = cookies[accessCookieName(pad.slug)];
+      if (accessToken && this.db.hasValidAccessGrant(pad.id, hashToken(accessToken))) {
+        return {
+          hasAccess: true,
+          locked: false,
+          requiresSecretCode: false,
+          isOwner: false,
+          canEdit: pad.allowEditing,
+          role: 'COLLABORATOR',
+          accessMethod: 'LINK',
+        };
+      }
+      return {
+        hasAccess: false,
+        locked: true,
+        requiresSecretCode: false,
+        isOwner: false,
+        canEdit: false,
+        role: 'COLLABORATOR',
+        accessMethod: 'NONE',
+      };
+    }
+
+    // 6. UNLISTED or PUBLIC with linkAccessEnabled + collaborationEnabled
+    return {
+      hasAccess: true,
+      locked: false,
+      requiresSecretCode: false,
+      isOwner: false,
+      canEdit: pad.allowEditing,
+      role: 'COLLABORATOR',
+      accessMethod: 'LINK',
+    };
   }
 
   getOrCreateRoom(pad: PadRecord): ActiveRoom {
     const existing = this.rooms.get(pad.id);
     if (existing && !existing.destroyed) {
+      existing.editorMode = pad.editorMode;
+      existing.autoSaveEnabled = pad.autoSaveEnabled;
       return existing;
     }
 
@@ -368,9 +524,10 @@ export class CollaborationManager {
       padId: pad.id,
       slug: pad.slug,
       editorMode: pad.editorMode,
+      autoSaveEnabled: pad.autoSaveEnabled,
       doc,
       awareness,
-      sockets: new Map<string, Set<number>>(),
+      sockets: new Map<string, SocketPeerMeta>(),
       pendingUpdates: [],
       flushTimer: null,
       snapshotTimer: null,
@@ -383,7 +540,6 @@ export class CollaborationManager {
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === 'db-load' || room.destroyed) return;
 
-      // Broadcast delta update to all connected clients in this pad room (except sender if socket.id)
       if (this.io) {
         const encoder = encoding.createEncoder();
         syncProtocol.writeUpdate(encoder, update);
@@ -395,12 +551,16 @@ export class CollaborationManager {
         } else {
           this.io.to(roomChannel).emit('yjs:sync', encoded);
         }
-        this.io.to(roomChannel).emit('pad:save-status', { status: 'saving' });
       }
 
       room.pendingUpdates.push(update);
-      this.scheduleFlush(room);
-      this.scheduleSnapshot(room);
+      if (room.autoSaveEnabled) {
+        if (this.io) {
+          this.io.to(this.socketRoomName(room.padId)).emit('pad:save-status', { status: 'saving' });
+        }
+        this.scheduleFlush(room);
+        this.scheduleSnapshot(room);
+      }
     });
 
     awareness.on(
@@ -414,7 +574,7 @@ export class CollaborationManager {
         if (changedClients.length === 0) return;
 
         if (typeof origin === 'string' && room.sockets.has(origin)) {
-          const tracked = room.sockets.get(origin)!;
+          const tracked = room.sockets.get(origin)!.awarenessClientIds;
           for (const id of changes.added) tracked.add(id);
           for (const id of changes.updated) tracked.add(id);
           for (const id of changes.removed) tracked.delete(id);
@@ -465,7 +625,6 @@ export class CollaborationManager {
 
     try {
       const updatedAt = this.db.appendYjsUpdate(room.padId, merged);
-      // Compact updates if too many rows accumulate
       const storedCount = this.db.getYjsUpdates(room.padId).length;
       if (storedCount > 40) {
         const fullState = Y.encodeStateAsUpdate(room.doc);
@@ -481,6 +640,13 @@ export class CollaborationManager {
     } catch (err) {
       console.error('Failed to flush Yjs updates:', err);
     }
+  }
+
+  forceSavePad(pad: PadRecord): string {
+    const room = this.getOrCreateRoom(pad);
+    this.flushRoomUpdates(room);
+    this.createAutoSnapshotIfChanged(room, 'Manual save');
+    return new Date().toISOString();
   }
 
   createAutoSnapshotIfChanged(room: ActiveRoom, summary: string): SnapshotRecord | null {
@@ -518,7 +684,10 @@ export class CollaborationManager {
     });
     room.lastSnapshotDigest = this.digestContent(content.text, content.html);
     room.lastSnapshotAt = Date.now();
-    this.db.logActivity(pad.id, 'SNAPSHOT_CREATED', 'collaborator', { version: snap.version, summary });
+    this.db.logActivity(pad.id, 'SNAPSHOT_CREATED', 'collaborator', {
+      version: snap.version,
+      summary,
+    });
     return snap;
   }
 
@@ -531,14 +700,53 @@ export class CollaborationManager {
     return content;
   }
 
+  migrateEditorMode(pad: PadRecord, prevMode: EditorMode, nextMode: EditorMode): void {
+    if (prevMode === nextMode) return;
+    const room = this.getOrCreateRoom(pad);
+    this.flushRoomUpdates(room);
+
+    if (prevMode === 'PLAIN' && nextMode === 'RICH') {
+      const plainText = room.doc.getText('plain').toString();
+      const lines = plainText.split('\n');
+      room.doc.transact(() => {
+        const frag = room.doc.getXmlFragment('prosemirror');
+        if (frag.length > 0) frag.delete(0, frag.length);
+        const nodes = lines.map((line) => {
+          const p = new Y.XmlElement('paragraph');
+          if (line.length > 0) {
+            const xt = new Y.XmlText();
+            xt.insert(0, line);
+            p.insert(0, [xt]);
+          }
+          return p;
+        });
+        if (nodes.length > 0) {
+          frag.insert(0, nodes);
+        }
+      }, 'mode-switch');
+    } else if (prevMode === 'RICH' && nextMode === 'PLAIN') {
+      const richContent = extractDocContent(room.doc, 'RICH');
+      room.doc.transact(() => {
+        const yText = room.doc.getText('plain');
+        if (yText.length > 0) yText.delete(0, yText.length);
+        if (richContent.text.length > 0) yText.insert(0, richContent.text);
+      }, 'mode-switch');
+    }
+
+    room.editorMode = nextMode;
+    this.flushRoomUpdates(room);
+    this.createAutoSnapshotIfChanged(
+      room,
+      `Switched to ${nextMode === 'PLAIN' ? 'Plain Text' : 'Rich Text'}`,
+    );
+  }
+
   restoreSnapshot(pad: PadRecord, snapshot: SnapshotRecord): SnapshotRecord {
     const room = this.getOrCreateRoom(pad);
     this.flushRoomUpdates(room);
 
-    // Preserve current state as an immutable pre-restore snapshot if it changed
     this.createAutoSnapshotIfChanged(room, `Before restoring v${snapshot.version}`);
 
-    // Apply restored content inside a fresh Yjs transaction so CRDT clocks advance for all peers
     if (pad.editorMode === 'PLAIN') {
       room.doc.transact(() => {
         const yText = room.doc.getText('plain');
@@ -555,7 +763,9 @@ export class CollaborationManager {
         Y.applyUpdate(snapDoc, snapshot.yjsState);
       }
       const snapFrag = snapDoc.getXmlFragment('prosemirror');
-      const clonedNodes = snapFrag.toArray().map((n) => cloneXmlNode(n as Y.XmlElement | Y.XmlText));
+      const clonedNodes = snapFrag
+        .toArray()
+        .map((n) => cloneXmlNode(n as Y.XmlElement | Y.XmlText));
 
       room.doc.transact(() => {
         const liveFrag = room.doc.getXmlFragment('prosemirror');
@@ -597,9 +807,34 @@ export class CollaborationManager {
     return newSnapshot;
   }
 
-  broadcastMetadataUpdate(pad: PadRecord): void {
-    if (!this.io) return;
-    this.io.to(this.socketRoomName(pad.id)).emit('pad:metadata-updated', this.toSafeMetadata(pad));
+  enforcePolicyUpdate(pad: PadRecord): void {
+    const room = this.rooms.get(pad.id);
+    if (room) {
+      room.editorMode = pad.editorMode;
+      room.autoSaveEnabled = pad.autoSaveEnabled;
+
+      for (const [socketId, peer] of Array.from(room.sockets.entries())) {
+        if (peer.isOwner) continue;
+
+        const cookies = parseCookieHeader(peer.socket.handshake.headers.cookie);
+        const access = this.resolveAccess(pad, cookies);
+        if (!access.hasAccess) {
+          peer.socket.emit('pad:access-revoked', {
+            error: 'Access to this pad was restricted by the owner.',
+          });
+          this.removeSocketFromRoom(pad.id, peer.socket);
+          peer.socket.disconnect(true);
+          continue;
+        }
+
+        peer.canEdit = access.canEdit;
+        room.sockets.set(socketId, peer);
+      }
+    }
+
+    if (this.io) {
+      this.io.to(this.socketRoomName(pad.id)).emit('pad:metadata-updated', this.toSafeMetadata(pad));
+    }
   }
 
   notifyPadDeleted(padId: string): void {
@@ -617,9 +852,13 @@ export class CollaborationManager {
     const room = this.rooms.get(padId);
     if (!room || room.destroyed) return;
 
-    const clientIds = room.sockets.get(socket.id);
-    if (clientIds && clientIds.size > 0) {
-      awarenessProtocol.removeAwarenessStates(room.awareness, Array.from(clientIds), 'disconnect');
+    const peer = room.sockets.get(socket.id);
+    if (peer && peer.awarenessClientIds.size > 0) {
+      awarenessProtocol.removeAwarenessStates(
+        room.awareness,
+        Array.from(peer.awarenessClientIds),
+        'disconnect',
+      );
     }
     room.sockets.delete(socket.id);
 

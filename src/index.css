@@ -171,3 +171,11 @@
   pointer-events: none;
   z-index: 20;
 }
+
+.hide-collab-cursors .collaboration-cursor__caret {
+  display: none !important;
+}
+
+.hide-collab-names .collaboration-cursor__label {
+  display: none !important;
+}

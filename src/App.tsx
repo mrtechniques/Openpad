@@ -1,46 +1,110 @@
+import { Loader2 } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import { LandingPage } from './components/LandingPage.tsx';
+import type { AnonymousSessionInfo, PadMetadata } from '../shared/types.ts';
+import { EntryScreen } from './components/EntryScreen.tsx';
 import { PadWorkspace } from './components/PadWorkspace.tsx';
+import { fetchCurrentSession } from './lib/api.ts';
 
-function parseRoute(pathname: string): { view: 'landing' } | { view: 'pad'; slug: string } {
+function parsePadSlug(pathname: string): string | null {
   const match = pathname.match(/^\/p\/([A-Za-z0-9_-]{6,32})\/?$/);
-  if (match) {
-    return { view: 'pad', slug: match[1] };
-  }
-  return { view: 'landing' };
+  return match ? match[1] : null;
 }
 
 export default function App() {
-  const [route, setRoute] = useState(() => parseRoute(window.location.pathname));
+  const [slugRoute, setSlugRoute] = useState<string | null>(() =>
+    parsePadSlug(window.location.pathname),
+  );
+  const [bootstrapping, setBootstrapping] = useState<boolean>(() => !parsePadSlug(window.location.pathname));
+  const [activePad, setActivePad] = useState<PadMetadata | null>(null);
+  const [activeSession, setActiveSession] = useState<AnonymousSessionInfo | null>(null);
+  const [justCreatedSecret, setJustCreatedSecret] = useState<string | null>(null);
+  const [entryError, setEntryError] = useState<string | null>(null);
 
   useEffect(() => {
     const onPopState = () => {
-      setRoute(parseRoute(window.location.pathname));
+      setSlugRoute(parsePadSlug(window.location.pathname));
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const navigateToPad = useCallback((slug: string) => {
-    const targetPath = `/p/${slug}`;
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, '', targetPath);
+  // Restore authenticated session on refresh when visiting /
+  useEffect(() => {
+    if (slugRoute) {
+      setBootstrapping(false);
+      return;
     }
-    setRoute({ view: 'pad', slug });
-    window.scrollTo({ top: 0 });
-  }, []);
 
-  const navigateHome = useCallback(() => {
+    let cancelled = false;
+    fetchCurrentSession()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.authenticated && res.pad && res.session) {
+          setActivePad(res.pad);
+          setActiveSession(res.session);
+          window.history.replaceState({}, '', `/p/${res.pad.slug}`);
+          setSlugRoute(res.pad.slug);
+        }
+      })
+      .catch(() => {
+        // stay on entry screen
+      })
+      .finally(() => {
+        if (!cancelled) setBootstrapping(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [slugRoute]);
+
+  const handleAuthenticated = useCallback(
+    (payload: {
+      pad: PadMetadata;
+      session: AnonymousSessionInfo;
+      justCreatedSecretCode?: string;
+    }) => {
+      setEntryError(null);
+      setActivePad(payload.pad);
+      setActiveSession(payload.session);
+      setJustCreatedSecret(payload.justCreatedSecretCode || null);
+      window.history.pushState({}, '', `/p/${payload.pad.slug}`);
+      setSlugRoute(payload.pad.slug);
+    },
+    [],
+  );
+
+  const handleExitToEntry = useCallback((message?: string) => {
+    setActivePad(null);
+    setActiveSession(null);
+    setJustCreatedSecret(null);
+    setEntryError(message || null);
     if (window.location.pathname !== '/') {
       window.history.pushState({}, '', '/');
     }
-    setRoute({ view: 'landing' });
-    window.scrollTo({ top: 0 });
+    setSlugRoute(null);
   }, []);
 
-  if (route.view === 'pad') {
-    return <PadWorkspace key={route.slug} slug={route.slug} onNavigateHome={navigateHome} />;
+  if (bootstrapping) {
+    return (
+      <div className="min-h-screen bg-white dark:bg-[#0B0F17] flex items-center justify-center">
+        <Loader2 className="w-5 h-5 animate-spin text-blue-600 dark:text-blue-400" />
+      </div>
+    );
   }
 
-  return <LandingPage onNavigatePad={navigateToPad} />;
+  if (slugRoute) {
+    return (
+      <PadWorkspace
+        key={slugRoute}
+        slug={slugRoute}
+        initialPad={activePad && activePad.slug === slugRoute ? activePad : null}
+        initialSession={activeSession}
+        initialSecretCode={justCreatedSecret}
+        onExitToEntry={handleExitToEntry}
+      />
+    );
+  }
+
+  return <EntryScreen initialError={entryError} onAuthenticated={handleAuthenticated} />;
 }

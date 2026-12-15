@@ -5,14 +5,33 @@ import sanitizeHtml from 'sanitize-html';
 import type { PadExpirationOption } from '../shared/types.ts';
 
 const SLUG_REGEX = /^[A-Za-z0-9_-]{6,32}$/;
+// Unambiguous Crockford-inspired uppercase alphabet (excludes 0/O, 1/I/L)
+const SECRET_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
 export function isValidSlug(slug: string): boolean {
   return SLUG_REGEX.test(slug);
 }
 
 export function generatePadSlug(): string {
-  // 9 random bytes -> 12 URL-safe base64url chars (~72 bits of entropy)
   return crypto.randomBytes(9).toString('base64url');
+}
+
+export function generateSecretCode(prefix: 'OP' | 'CO' = 'OP'): string {
+  const bytes = crypto.randomBytes(15);
+  let chars = '';
+  for (let i = 0; i < 15; i++) {
+    chars += SECRET_CODE_ALPHABET[bytes[i] % SECRET_CODE_ALPHABET.length];
+  }
+  return `${prefix}-${chars.slice(0, 5)}-${chars.slice(5, 10)}-${chars.slice(10, 15)}`;
+}
+
+export function normalizeSecretCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+export function hashSecretCode(rawCode: string): string {
+  const normalized = normalizeSecretCode(rawCode);
+  return crypto.createHash('sha256').update(`openpad:secret:${normalized}`, 'utf8').digest('hex');
 }
 
 export function generateCapabilityToken(): string {
@@ -43,7 +62,7 @@ export async function hashPassword(password: string): Promise<string> {
     salt,
     parallelism: 1,
     iterations: 3,
-    memorySize: 16384, // 16 MB balanced for interactive server responsiveness
+    memorySize: 16384,
     hashLength: 32,
     outputType: 'encoded',
   });
@@ -57,6 +76,8 @@ export async function verifyPassword(password: string, encodedHash: string): Pro
     return false;
   }
 }
+
+export const SESSION_COOKIE_NAME = 'op_sess';
 
 export function ownerCookieName(slug: string): string {
   return `op_own_${slug}`;
@@ -114,12 +135,22 @@ export function parseCookieHeader(cookieHeader: string | undefined): Record<stri
   return result;
 }
 
-export function computeExpiresAt(option?: PadExpirationOption): string | null {
+export function computeExpiresAt(
+  option?: PadExpirationOption,
+  customIso?: string | null,
+): string | null {
   if (!option || option === 'never') return null;
+  if (option === 'custom') {
+    if (!customIso) return null;
+    const parsed = new Date(customIso);
+    if (Number.isNaN(parsed.getTime()) || parsed.getTime() <= Date.now()) {
+      throw new Error('Custom expiration date must be in the future.');
+    }
+    return parsed.toISOString();
+  }
   const now = Date.now();
-  const durations: Record<Exclude<PadExpirationOption, 'never'>, number> = {
-    '1h': 1000 * 60 * 60,
-    '24h': 1000 * 60 * 60 * 24,
+  const durations: Record<'1d' | '7d' | '30d', number> = {
+    '1d': 1000 * 60 * 60 * 24,
     '7d': 1000 * 60 * 60 * 24 * 7,
     '30d': 1000 * 60 * 60 * 24 * 30,
   };
@@ -168,7 +199,6 @@ export function isOriginAllowed(req: Request): boolean {
   const host = (req.headers['x-forwarded-host'] as string | undefined) || req.headers.host;
   const hasCustomHeader = req.headers['x-requested-with'] === 'OpenPad';
 
-  // If browser sends an Origin header, enforce host match or explicit allowlist
   if (origin) {
     try {
       const originHost = new URL(origin).host;
@@ -191,7 +221,6 @@ export function isOriginAllowed(req: Request): boolean {
     }
   }
 
-  // Non-browser API clients or same-origin requests with X-Requested-With
   if (hasCustomHeader) return true;
   if (req.headers.referer && host) {
     try {
@@ -200,7 +229,6 @@ export function isOriginAllowed(req: Request): boolean {
       return false;
     }
   }
-  // Allow when neither Origin nor Referer is present only if running non-browser test/CLI with custom header or non-cookie endpoint
   return !req.headers.cookie;
 }
 
@@ -214,4 +242,37 @@ export function csrfProtectionMiddleware(req: Request, res: Response, next: Next
     return;
   }
   next();
+}
+
+const ANONYMOUS_ANIMALS = [
+  'Fox',
+  'Heron',
+  'Finch',
+  'Lynx',
+  'Wren',
+  'Otter',
+  'Crane',
+  'Owl',
+  'Swift',
+  'Badger',
+  'Hare',
+  'Robin',
+];
+const ANONYMOUS_TONES = ['Cobalt', 'Amber', 'Emerald', 'Crimson', 'Indigo', 'Teal', 'Slate', 'Coral'];
+const COLLABORATOR_COLORS = [
+  '#2563EB',
+  '#D97706',
+  '#059669',
+  '#DC2626',
+  '#7C3AED',
+  '#0891B2',
+  '#DB2777',
+  '#4F46E5',
+];
+
+export function generateAnonymousPersona(): { displayName: string; color: string } {
+  const tone = ANONYMOUS_TONES[crypto.randomInt(ANONYMOUS_TONES.length)];
+  const animal = ANONYMOUS_ANIMALS[crypto.randomInt(ANONYMOUS_ANIMALS.length)];
+  const color = COLLABORATOR_COLORS[crypto.randomInt(COLLABORATOR_COLORS.length)];
+  return { displayName: `${tone} ${animal}`, color };
 }

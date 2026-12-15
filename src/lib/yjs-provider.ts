@@ -4,7 +4,7 @@ import { io, type Socket } from 'socket.io-client';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import type { CollaboratorPresence, PadMetadata, SaveStatus } from '../../shared/types.ts';
+import type { CollaboratorPresence, PadMetadata, SaveStatus, SessionRole } from '../../shared/types.ts';
 
 const ANONYMOUS_ANIMALS = [
   'Fox',
@@ -32,15 +32,15 @@ const ANONYMOUS_TONES = [
   'Coral',
 ];
 
-const COLLABORATOR_COLORS = [
-  '#2563EB', // Cobalt
-  '#D97706', // Amber
-  '#059669', // Emerald
-  '#DC2626', // Crimson
-  '#7C3AED', // Violet
-  '#0891B2', // Cyan
-  '#DB2777', // Rose
-  '#4F46E5', // Indigo
+export const COLLABORATOR_COLORS = [
+  '#2563EB',
+  '#D97706',
+  '#059669',
+  '#DC2626',
+  '#7C3AED',
+  '#0891B2',
+  '#DB2777',
+  '#4F46E5',
 ];
 
 export interface AnonymousIdentity {
@@ -48,7 +48,10 @@ export interface AnonymousIdentity {
   color: string;
 }
 
-export function getOrCreateAnonymousIdentity(): AnonymousIdentity {
+export function getOrCreateAnonymousIdentity(preferred?: Partial<AnonymousIdentity>): AnonymousIdentity {
+  if (preferred?.name && preferred?.color) {
+    return { name: preferred.name, color: preferred.color };
+  }
   try {
     const raw = sessionStorage.getItem('openpad-identity');
     if (raw) {
@@ -80,15 +83,17 @@ export interface ProviderCallbacks {
   onSyncedChange?: (synced: boolean) => void;
   onPresenceChange?: (participants: CollaboratorPresence[]) => void;
   onMetadataUpdated?: (pad: PadMetadata) => void;
+  onPermissionChange?: (perms: { isOwner: boolean; canEdit: boolean }) => void;
   onPadRestored?: (payload: { version: number; restoredFromVersion: number }) => void;
   onPadDeleted?: () => void;
+  onAccessRevoked?: (message: string) => void;
   onError?: (message: string) => void;
 }
 
 export class SocketIOYjsProvider {
   public readonly doc: Y.Doc;
   public readonly awareness: awarenessProtocol.Awareness;
-  public readonly identity: AnonymousIdentity;
+  public identity: AnonymousIdentity;
   private socket: Socket;
   private synced = false;
   private connected = false;
@@ -96,15 +101,21 @@ export class SocketIOYjsProvider {
   private callbacks: ProviderCallbacks;
   private listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 
-  constructor(private slug: string, callbacks: ProviderCallbacks = {}) {
+  constructor(
+    private slug: string,
+    callbacks: ProviderCallbacks = {},
+    initialIdentity?: Partial<AnonymousIdentity> & { role?: SessionRole; canEdit?: boolean },
+  ) {
     this.doc = new Y.Doc();
     this.awareness = new awarenessProtocol.Awareness(this.doc);
-    this.identity = getOrCreateAnonymousIdentity();
+    this.identity = getOrCreateAnonymousIdentity(initialIdentity);
     this.callbacks = callbacks;
 
     this.awareness.setLocalStateField('user', {
       name: this.identity.name,
       color: this.identity.color,
+      role: initialIdentity?.role,
+      canEdit: initialIdentity?.canEdit,
     });
 
     this.socket = io({
@@ -120,7 +131,24 @@ export class SocketIOYjsProvider {
     this.bindEvents();
   }
 
-  // EventEmitter compatibility for Tiptap CollaborationCursor
+  updateIdentity(next: Partial<AnonymousIdentity>): void {
+    this.identity = {
+      name: next.name ?? this.identity.name,
+      color: next.color ?? this.identity.color,
+    };
+    try {
+      sessionStorage.setItem('openpad-identity', JSON.stringify(this.identity));
+    } catch {
+      // ignore
+    }
+    const prev = (this.awareness.getLocalState()?.user as Record<string, unknown>) || {};
+    this.awareness.setLocalStateField('user', {
+      ...prev,
+      name: this.identity.name,
+      color: this.identity.color,
+    });
+  }
+
   on(event: string, fn: (...args: unknown[]) => void): void {
     if (!this.listeners.has(event)) {
       this.listeners.set(event, new Set());
@@ -162,30 +190,39 @@ export class SocketIOYjsProvider {
       this.callbacks.onStatusChange?.('saving');
       this.emitLocal('status', { status: 'connected' });
 
-      this.socket.emit('pad:join', { slug: this.slug }, (resp: { ok: boolean; error?: string }) => {
-        if (this.destroyed) return;
-        if (!resp?.ok) {
-          this.callbacks.onError?.(resp?.error || 'Unable to join pad session.');
-          return;
-        }
+      this.socket.emit(
+        'pad:join',
+        { slug: this.slug },
+        (resp: { ok: boolean; error?: string; isOwner?: boolean; canEdit?: boolean }) => {
+          if (this.destroyed) return;
+          if (!resp?.ok) {
+            this.callbacks.onError?.(resp?.error || 'Unable to join pad session.');
+            return;
+          }
 
-        // Initiate SyncStep1 from client -> server so offline changes are also reconciled
-        const encoder = encoding.createEncoder();
-        syncProtocol.writeSyncStep1(encoder, this.doc);
-        this.socket.emit('yjs:sync', encoding.toUint8Array(encoder));
+          if (resp.isOwner !== undefined && resp.canEdit !== undefined) {
+            this.callbacks.onPermissionChange?.({
+              isOwner: resp.isOwner,
+              canEdit: resp.canEdit,
+            });
+          }
 
-        // Broadcast local awareness immediately after joining
-        const awarenessBytes = awarenessProtocol.encodeAwarenessUpdate(this.awareness, [
-          this.doc.clientID,
-        ]);
-        this.socket.emit('yjs:awareness', awarenessBytes);
+          const encoder = encoding.createEncoder();
+          syncProtocol.writeSyncStep1(encoder, this.doc);
+          this.socket.emit('yjs:sync', encoding.toUint8Array(encoder));
 
-        this.synced = true;
-        this.callbacks.onSyncedChange?.(true);
-        this.callbacks.onStatusChange?.('saved');
-        this.emitLocal('sync', true);
-        this.emitPresence();
-      });
+          const awarenessBytes = awarenessProtocol.encodeAwarenessUpdate(this.awareness, [
+            this.doc.clientID,
+          ]);
+          this.socket.emit('yjs:awareness', awarenessBytes);
+
+          this.synced = true;
+          this.callbacks.onSyncedChange?.(true);
+          this.callbacks.onStatusChange?.('saved');
+          this.emitLocal('sync', true);
+          this.emitPresence();
+        },
+      );
     });
 
     this.socket.on('disconnect', () => {
@@ -236,6 +273,20 @@ export class SocketIOYjsProvider {
       this.callbacks.onMetadataUpdated?.(pad);
     });
 
+    this.socket.on('pad:permission-denied', (payload: { error?: string }) => {
+      if (this.destroyed) return;
+      if (payload?.error) {
+        this.callbacks.onError?.(payload.error);
+      }
+    });
+
+    this.socket.on('pad:access-revoked', (payload: { error?: string }) => {
+      if (this.destroyed) return;
+      this.callbacks.onAccessRevoked?.(
+        payload?.error || 'Access to this pad was restricted by the owner.',
+      );
+    });
+
     this.socket.on('pad:restored', (payload: { version: number; restoredFromVersion: number }) => {
       if (this.destroyed) return;
       this.callbacks.onPadRestored?.(payload);
@@ -261,7 +312,7 @@ export class SocketIOYjsProvider {
   };
 
   private handleLocalDocUpdate = (update: Uint8Array, origin: unknown) => {
-    if (origin === 'remote' || this.destroyed) return;
+    if (origin === 'remote' || origin === 'mode-switch' || this.destroyed) return;
     if (!this.connected) {
       this.callbacks.onStatusChange?.(navigator.onLine ? 'reconnecting' : 'offline');
       return;
@@ -290,20 +341,19 @@ export class SocketIOYjsProvider {
     const list: CollaboratorPresence[] = [];
 
     states.forEach((state, clientId) => {
-      const user = state.user as { name?: string; color?: string } | undefined;
-      const cursor = state.plainCursor as
-        | { line?: number; column?: number; selectionLength?: number }
+      const user = state.user as
+        | { name?: string; color?: string; role?: SessionRole; canEdit?: boolean }
         | undefined;
       list.push({
         clientId,
         name: user?.name || `Guest ${String(clientId).slice(-4)}`,
         color: user?.color || '#2563EB',
         isSelf: clientId === this.doc.clientID,
-        cursor,
+        role: user?.role,
+        canEdit: user?.canEdit,
       });
     });
 
-    // Self first, then alphabetical by name
     list.sort((a, b) => {
       if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
       return a.name.localeCompare(b.name);
@@ -311,11 +361,6 @@ export class SocketIOYjsProvider {
 
     this.callbacks.onPresenceChange?.(list);
   };
-
-  updatePlainCursor(cursor: { line: number; column: number; selectionLength: number }): void {
-    if (this.destroyed) return;
-    this.awareness.setLocalStateField('plainCursor', cursor);
-  }
 
   get isSynced(): boolean {
     return this.synced;
