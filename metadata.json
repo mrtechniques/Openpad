@@ -1,6 +1,6 @@
 {
   "name": "OpenPad",
-  "description": "Anonymous-first real-time collaborative notepad with Yjs CRDT synchronization, plain and rich text editing, version history, and privacy controls.",
+  "description": "Minimal URL-based real-time collaborative notepad with Yjs CRDT synchronization, plain and rich text modes, version history, and privacy controls.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

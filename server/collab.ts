@@ -5,13 +5,12 @@ import type { Server as SocketIOServer, Socket } from 'socket.io';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
+import { parseCanonicalPath } from '../shared/path.ts';
 import type { EditorMode, PadMetadata, SessionRole } from '../shared/types.ts';
 import type { OpenPadDatabase, PadRecord, SnapshotRecord } from './db.ts';
 import {
-  SESSION_COOKIE_NAME,
   accessCookieName,
   hashToken,
-  isValidSlug,
   ownerCookieName,
   parseCookieHeader,
   safeEqualHash,
@@ -25,12 +24,11 @@ const ROOM_IDLE_EVICT_MS = 10_000;
 export interface ResolvedPadAccess {
   hasAccess: boolean;
   locked: boolean;
-  requiresSecretCode: boolean;
+  requiresOwnerAuth: boolean;
   isOwner: boolean;
   canEdit: boolean;
   role: SessionRole;
-  accessMethod: 'OWNER_SESSION' | 'COLLAB_SESSION' | 'LINK' | 'NONE';
-  sessionId?: string;
+  accessMethod: 'OWNER_COOKIE' | 'ACCESS_GRANT' | 'LINK' | 'NONE';
 }
 
 function escapeHtml(str: string): string {
@@ -174,7 +172,7 @@ interface SocketPeerMeta {
 
 interface ActiveRoom {
   padId: string;
-  slug: string;
+  canonicalPath: string;
   editorMode: EditorMode;
   autoSaveEnabled: boolean;
   doc: Y.Doc;
@@ -203,19 +201,24 @@ export class CollaborationManager {
 
       socket.on('pad:join', (payload: unknown, ack?: (resp: Record<string, unknown>) => void) => {
         try {
-          const slug =
-            payload && typeof payload === 'object' && 'slug' in payload
-              ? String((payload as { slug: unknown }).slug)
-              : '';
+          const rawPath =
+            payload && typeof payload === 'object'
+              ? 'path' in payload
+                ? String((payload as { path: unknown }).path)
+                : 'canonicalPath' in payload
+                  ? String((payload as { canonicalPath: unknown }).canonicalPath)
+                  : '/'
+              : '/';
 
-          if (!isValidSlug(slug)) {
-            ack?.({ ok: false, error: 'Invalid pad identifier.' });
+          const parsed = parseCanonicalPath(rawPath);
+          if (!parsed.ok) {
+            ack?.({ ok: false, error: parsed.error });
             return;
           }
 
-          const pad = this.db.getPadBySlug(slug);
+          const pad = this.db.getPadByCanonicalPath(parsed.canonicalPath);
           if (!pad) {
-            ack?.({ ok: false, error: 'Pad not found or expired.' });
+            ack?.({ ok: false, error: 'Document not found or expired.' });
             return;
           }
 
@@ -225,8 +228,8 @@ export class CollaborationManager {
             ack?.({
               ok: false,
               error: access.locked
-                ? 'Password required to access this pad.'
-                : 'Access denied. Valid secret code or link authorization required.',
+                ? 'Password required to access this document.'
+                : 'Access denied. This document is private or link sharing is disabled.',
             });
             return;
           }
@@ -252,12 +255,10 @@ export class CollaborationManager {
             room.evictTimer = null;
           }
 
-          // Send Yjs Sync Step 1 from server -> client
           const encoder = encoding.createEncoder();
           syncProtocol.writeSyncStep1(encoder, room.doc);
           socket.emit('yjs:sync', Buffer.from(encoding.toUint8Array(encoder)));
 
-          // Send existing awareness states to joining client
           const awarenessStates = room.awareness.getStates();
           if (awarenessStates.size > 0) {
             const awarenessUpdate = awarenessProtocol.encodeAwarenessUpdate(
@@ -292,14 +293,16 @@ export class CollaborationManager {
           const bytes = this.toUint8Array(rawMessage);
           if (!bytes || bytes.byteLength === 0 || bytes.byteLength > 1_000_000) return;
 
-          // Inspect sync message type (0=SyncStep1, 1=SyncStep2, 2=Update)
           const peekDecoder = decoding.createDecoder(bytes);
           const messageType = decoding.readVarUint(peekDecoder);
 
-          // Enforce read-only permissions at the WebSocket boundary
-          if ((messageType === syncProtocol.messageYjsSyncStep2 || messageType === syncProtocol.messageYjsUpdate) && !peer.canEdit) {
+          if (
+            (messageType === syncProtocol.messageYjsSyncStep2 ||
+              messageType === syncProtocol.messageYjsUpdate) &&
+            !peer.canEdit
+          ) {
             socket.emit('pad:permission-denied', {
-              error: 'Read-only access: editing is disabled for collaborators.',
+              error: 'Read-only access: editing is disabled for this document.',
             });
             return;
           }
@@ -353,7 +356,8 @@ export class CollaborationManager {
   toSafeMetadata(pad: PadRecord): PadMetadata {
     return {
       id: pad.id,
-      slug: pad.slug,
+      canonicalPath: pad.canonicalPath,
+      displayPath: pad.displayPath,
       title: pad.title,
       editorMode: pad.editorMode,
       visibility: pad.visibility,
@@ -361,8 +365,8 @@ export class CollaborationManager {
       linkAccessEnabled: pad.linkAccessEnabled,
       allowEditing: pad.allowEditing,
       autoSaveEnabled: pad.autoSaveEnabled,
-      hasCollaboratorCode: pad.hasCollaboratorCode,
       hasPassword: pad.hasPassword,
+      hasOwnerRecoveryKey: pad.hasOwnerRecoveryKey,
       createdAt: pad.createdAt,
       updatedAt: pad.updatedAt,
       expiresAt: pad.expiresAt,
@@ -378,69 +382,86 @@ export class CollaborationManager {
   }
 
   resolveAccess(pad: PadRecord, cookies: Record<string, string>): ResolvedPadAccess {
-    // 1. Check active AnonymousSession cookie (op_sess)
-    const sessionToken = cookies[SESSION_COOKIE_NAME];
-    if (sessionToken) {
-      const session = this.db.getAnonymousSessionByTokenHash(hashToken(sessionToken));
-      if (session && session.padId === pad.id) {
-        if (session.role === 'OWNER') {
-          return {
-            hasAccess: true,
-            locked: false,
-            requiresSecretCode: false,
-            isOwner: true,
-            canEdit: true,
-            role: 'OWNER',
-            accessMethod: 'OWNER_SESSION',
-            sessionId: session.id,
-          };
-        }
-        // Collaborator session: respect server-side collaborationEnabled & allowEditing flags
-        if (!pad.collaborationEnabled) {
-          return {
-            hasAccess: false,
-            locked: false,
-            requiresSecretCode: true,
-            isOwner: false,
-            canEdit: false,
-            role: 'COLLABORATOR',
-            accessMethod: 'NONE',
-            sessionId: session.id,
-          };
-        }
-        return {
-          hasAccess: true,
-          locked: false,
-          requiresSecretCode: false,
-          isOwner: false,
-          canEdit: pad.allowEditing && session.canEdit,
-          role: 'COLLABORATOR',
-          accessMethod: 'COLLAB_SESSION',
-          sessionId: session.id,
-        };
-      }
-    }
-
-    // 2. Check legacy per-pad owner cookie if present (compat)
-    const ownerToken = cookies[ownerCookieName(pad.slug)];
-    if (ownerToken && safeEqualHash(hashToken(ownerToken), pad.ownerCodeHash)) {
+    // 1. Owner capability cookie (HttpOnly, stored as SHA-256 hash in pads.owner_token_hash)
+    const ownerToken = cookies[ownerCookieName(pad.id)];
+    if (ownerToken && safeEqualHash(hashToken(ownerToken), pad.ownerTokenHash)) {
       return {
         hasAccess: true,
         locked: false,
-        requiresSecretCode: false,
+        requiresOwnerAuth: false,
         isOwner: true,
         canEdit: true,
         role: 'OWNER',
-        accessMethod: 'OWNER_SESSION',
+        accessMethod: 'OWNER_COOKIE',
       };
     }
 
-    // 3. Private pads ALWAYS require secret-code session authorization
+    // 2. Explicit pad access grant cookie (INVITE_SESSION, OWNER_GRANT, or PASSWORD_GRANT)
+    const accessToken = cookies[accessCookieName(pad.id)];
+    if (accessToken) {
+      const grant = this.db.getAccessGrant(pad.id, hashToken(accessToken));
+      if (grant) {
+        if (grant.accessType === 'OWNER_GRANT') {
+          return {
+            hasAccess: true,
+            locked: false,
+            requiresOwnerAuth: false,
+            isOwner: true,
+            canEdit: true,
+            role: 'OWNER',
+            accessMethod: 'ACCESS_GRANT',
+          };
+        }
+
+        if (grant.accessType === 'INVITE_SESSION') {
+          if (!pad.collaborationEnabled) {
+            return {
+              hasAccess: false,
+              locked: false,
+              requiresOwnerAuth: true,
+              isOwner: false,
+              canEdit: false,
+              role: 'COLLABORATOR',
+              accessMethod: 'NONE',
+            };
+          }
+          const grantAllowsEdit = grant.permissions === 'EDIT' || grant.permissions === 'ADMIN';
+          return {
+            hasAccess: true,
+            locked: false,
+            requiresOwnerAuth: false,
+            isOwner: false,
+            canEdit: pad.allowEditing && grantAllowsEdit,
+            role: 'COLLABORATOR',
+            accessMethod: 'ACCESS_GRANT',
+          };
+        }
+
+        if (
+          grant.accessType === 'PASSWORD_GRANT' &&
+          pad.visibility === 'PASSWORD_PROTECTED' &&
+          pad.linkAccessEnabled &&
+          pad.collaborationEnabled
+        ) {
+          return {
+            hasAccess: true,
+            locked: false,
+            requiresOwnerAuth: false,
+            isOwner: false,
+            canEdit: pad.allowEditing,
+            role: 'COLLABORATOR',
+            accessMethod: 'ACCESS_GRANT',
+          };
+        }
+      }
+    }
+
+    // 3. Private pads are strictly restricted to owner + explicit invite sessions
     if (pad.visibility === 'PRIVATE') {
       return {
         hasAccess: false,
         locked: false,
-        requiresSecretCode: true,
+        requiresOwnerAuth: true,
         isOwner: false,
         canEdit: false,
         role: 'COLLABORATOR',
@@ -448,12 +469,12 @@ export class CollaborationManager {
       };
     }
 
-    // 4. Link-based access must be enabled for Unlisted/Public/Password-Protected links
+    // 4. Link-based access and live collaboration toggles
     if (!pad.linkAccessEnabled || !pad.collaborationEnabled) {
       return {
         hasAccess: false,
         locked: false,
-        requiresSecretCode: true,
+        requiresOwnerAuth: true,
         isOwner: false,
         canEdit: false,
         role: 'COLLABORATOR',
@@ -461,24 +482,12 @@ export class CollaborationManager {
       };
     }
 
-    // 5. Password-protected pad via link requires Argon2id password grant cookie
+    // 5. Password-protected pad requires Argon2id verification first
     if (pad.visibility === 'PASSWORD_PROTECTED') {
-      const accessToken = cookies[accessCookieName(pad.slug)];
-      if (accessToken && this.db.hasValidAccessGrant(pad.id, hashToken(accessToken))) {
-        return {
-          hasAccess: true,
-          locked: false,
-          requiresSecretCode: false,
-          isOwner: false,
-          canEdit: pad.allowEditing,
-          role: 'COLLABORATOR',
-          accessMethod: 'LINK',
-        };
-      }
       return {
         hasAccess: false,
         locked: true,
-        requiresSecretCode: false,
+        requiresOwnerAuth: false,
         isOwner: false,
         canEdit: false,
         role: 'COLLABORATOR',
@@ -486,11 +495,11 @@ export class CollaborationManager {
       };
     }
 
-    // 6. UNLISTED or PUBLIC with linkAccessEnabled + collaborationEnabled
+    // 6. UNLISTED (default for URL-based pads) or PUBLIC
     return {
       hasAccess: true,
       locked: false,
-      requiresSecretCode: false,
+      requiresOwnerAuth: false,
       isOwner: false,
       canEdit: pad.allowEditing,
       role: 'COLLABORATOR',
@@ -522,7 +531,7 @@ export class CollaborationManager {
 
     const room: ActiveRoom = {
       padId: pad.id,
-      slug: pad.slug,
+      canonicalPath: pad.canonicalPath,
       editorMode: pad.editorMode,
       autoSaveEnabled: pad.autoSaveEnabled,
       doc,
@@ -820,7 +829,7 @@ export class CollaborationManager {
         const access = this.resolveAccess(pad, cookies);
         if (!access.hasAccess) {
           peer.socket.emit('pad:access-revoked', {
-            error: 'Access to this pad was restricted by the owner.',
+            error: 'Access to this document was restricted by the owner.',
           });
           this.removeSocketFromRoom(pad.id, peer.socket);
           peer.socket.disconnect(true);

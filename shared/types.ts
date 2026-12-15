@@ -1,6 +1,6 @@
 export type EditorMode = 'PLAIN' | 'RICH';
 
-export type PadVisibility = 'PRIVATE' | 'UNLISTED' | 'PUBLIC' | 'PASSWORD_PROTECTED';
+export type PadVisibility = 'PUBLIC' | 'UNLISTED' | 'PRIVATE' | 'PASSWORD_PROTECTED';
 
 export type PadExpirationOption = 'never' | '1d' | '7d' | '30d' | 'custom';
 
@@ -8,7 +8,8 @@ export type SessionRole = 'OWNER' | 'COLLABORATOR';
 
 export interface PadMetadata {
   id: string;
-  slug: string;
+  canonicalPath: string;
+  displayPath: string;
   title: string;
   editorMode: EditorMode;
   visibility: PadVisibility;
@@ -16,8 +17,8 @@ export interface PadMetadata {
   linkAccessEnabled: boolean;
   allowEditing: boolean;
   autoSaveEnabled: boolean;
-  hasCollaboratorCode: boolean;
   hasPassword: boolean;
+  hasOwnerRecoveryKey: boolean;
   createdAt: string;
   updatedAt: string;
   expiresAt: string | null;
@@ -25,28 +26,21 @@ export interface PadMetadata {
 
 export interface AnonymousSessionInfo {
   id: string;
-  padId: string;
   role: SessionRole;
-  canEdit: boolean;
   displayName: string;
   color: string;
   expiresAt: string;
 }
 
-export interface SessionBootstrapResponse {
-  authenticated: boolean;
-  pad?: PadMetadata;
-  session?: AnonymousSessionInfo;
-}
-
-export interface PadGetResponse {
+export interface ResolvePadResponse {
   pad: PadMetadata;
+  created: boolean;
   locked: boolean;
-  requiresSecretCode: boolean;
+  requiresOwnerAuth: boolean;
   isOwner: boolean;
   canEdit: boolean;
   hasAccess: boolean;
-  session?: AnonymousSessionInfo;
+  session: AnonymousSessionInfo | null;
 }
 
 export interface PadSnapshotItem {
@@ -66,23 +60,6 @@ export interface PadActivityItem {
   actorId: string;
   metadata: Record<string, unknown>;
   createdAt: string;
-}
-
-export interface CreatePadPayload {
-  title?: string;
-  editorMode?: EditorMode;
-}
-
-export interface CreatePadResponse {
-  pad: PadMetadata;
-  secretCode: string;
-  session: AnonymousSessionInfo;
-}
-
-export interface EnterSecretCodeResponse {
-  pad: PadMetadata;
-  session: AnonymousSessionInfo;
-  requiresPassword?: boolean;
 }
 
 export interface UpdatePadPayload {
@@ -131,13 +108,13 @@ export interface EditorPreferences {
 }
 
 export const DEFAULT_EDITOR_PREFERENCES: EditorPreferences = {
-  fontFamily: 'sans',
+  fontFamily: 'mono',
   fontSize: 'md',
   lineSpacing: 'comfortable',
   textWidth: 'medium',
   showWordCount: true,
   showCharCount: true,
-  showLineNumbers: true,
+  showLineNumbers: false,
   spellCheck: true,
   focusMode: false,
   showOnlineParticipants: true,

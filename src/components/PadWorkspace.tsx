@@ -3,6 +3,7 @@ import {
   Check,
   CheckCircle2,
   CloudOff,
+  KeyRound,
   Loader2,
   Lock,
   RefreshCw,
@@ -18,7 +19,13 @@ import type {
   PadMetadata,
   SaveStatus,
 } from '../../shared/types.ts';
-import { fetchPad, unlockPad, updatePad } from '../lib/api.ts';
+import {
+  forceSavePad,
+  recoverPadOwnership,
+  resolvePadByPath,
+  unlockPad,
+  updatePad,
+} from '../lib/api.ts';
 import { loadEditorPreferences, saveEditorPreferences } from '../lib/preferences.ts';
 import { SocketIOYjsProvider } from '../lib/yjs-provider.ts';
 import { Logo } from './Logo.tsx';
@@ -28,34 +35,37 @@ import { SettingsDrawer, type SettingsTabId } from './SettingsDrawer.tsx';
 import { ThemeToggle } from './ThemeToggle.tsx';
 
 interface PadWorkspaceProps {
-  slug: string;
-  initialPad?: PadMetadata | null;
-  initialSession?: AnonymousSessionInfo | null;
-  initialSecretCode?: string | null;
-  onExitToEntry: (errorMessage?: string) => void;
+  canonicalPath: string;
+  displayPath: string;
+  inviteToken?: string;
+  onNavigate: (nextPath: string) => void;
 }
 
 export function PadWorkspace({
-  slug,
-  initialPad = null,
-  initialSession = null,
-  initialSecretCode = null,
-  onExitToEntry,
+  canonicalPath,
+  displayPath,
+  inviteToken,
+  onNavigate,
 }: PadWorkspaceProps) {
-  const [loading, setLoading] = useState(!initialPad);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [pad, setPad] = useState<PadMetadata | null>(initialPad);
-  const [session, setSession] = useState<AnonymousSessionInfo | null>(initialSession);
+  const [pad, setPad] = useState<PadMetadata | null>(null);
+  const [session, setSession] = useState<AnonymousSessionInfo | null>(null);
   const [locked, setLocked] = useState(false);
-  const [requiresSecretCode, setRequiresSecretCode] = useState(false);
-  const [isOwner, setIsOwner] = useState(initialSession?.role === 'OWNER');
-  const [canEdit, setCanEdit] = useState(initialSession?.canEdit ?? true);
-  const [knownSecretCode, setKnownSecretCode] = useState<string | null>(initialSecretCode);
+  const [requiresOwnerAuth, setRequiresOwnerAuth] = useState(false);
+  const [isOwner, setIsOwner] = useState(false);
+  const [canEdit, setCanEdit] = useState(true);
 
   // Password gate
   const [unlockPassword, setUnlockPassword] = useState('');
   const [unlocking, setUnlocking] = useState(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+
+  // Owner Recovery Key gate
+  const [showRecoveryForm, setShowRecoveryForm] = useState(false);
+  const [recoveryKeyInput, setRecoveryKeyInput] = useState('');
+  const [recovering, setRecovering] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
 
   // Real-time collaboration
   const [provider, setProvider] = useState<SocketIOYjsProvider | null>(null);
@@ -76,42 +86,44 @@ export function PadWorkspace({
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
   const [editingTitle, setEditingTitle] = useState(false);
-  const [titleDraft, setTitleDraft] = useState(initialPad?.title || '');
+  const [titleDraft, setTitleDraft] = useState('');
 
-  const loadPad = useCallback(async () => {
+  const resolveDocument = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetchPad(slug);
+      const res = await resolvePadByPath(displayPath, inviteToken);
       setPad(res.pad);
       setTitleDraft(res.pad.title);
       setLocked(res.locked);
-      setRequiresSecretCode(res.requiresSecretCode);
+      setRequiresOwnerAuth(res.requiresOwnerAuth);
       setIsOwner(res.isOwner);
       setCanEdit(res.canEdit);
       if (res.session) setSession(res.session);
+
+      if (inviteToken && window.location.search) {
+        window.history.replaceState({}, '', res.pad.displayPath);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to open pad.');
+      setError(err instanceof Error ? err.message : 'Unable to open document.');
     } finally {
       setLoading(false);
     }
-  }, [slug]);
+  }, [displayPath, inviteToken]);
 
   useEffect(() => {
-    if (!initialPad) {
-      loadPad();
-    }
-  }, [initialPad, loadPad]);
+    resolveDocument();
+  }, [resolveDocument]);
 
   // Connect SocketIOYjsProvider when authorized
   useEffect(() => {
-    if (!pad || locked || requiresSecretCode) {
+    if (!pad || locked || requiresOwnerAuth) {
       setProvider(null);
       return;
     }
 
     const instance = new SocketIOYjsProvider(
-      pad.slug,
+      pad.canonicalPath,
       {
         onStatusChange: (next) => setSaveStatus(next),
         onPresenceChange: (peers) => setParticipants(peers),
@@ -131,10 +143,12 @@ export function PadWorkspace({
           setTimeout(() => setBannerNotice(null), 5000);
         },
         onAccessRevoked: (msg) => {
-          onExitToEntry(msg);
+          setBannerNotice(msg);
+          setRequiresOwnerAuth(true);
         },
         onPadDeleted: () => {
-          onExitToEntry('This pad was permanently deleted by its owner.');
+          setBannerNotice('This document was deleted by its owner. Opening a fresh workspace...');
+          resolveDocument();
         },
         onError: (msg) => {
           setBannerNotice(msg);
@@ -145,7 +159,7 @@ export function PadWorkspace({
             name: session.displayName,
             color: session.color,
             role: session.role,
-            canEdit: session.canEdit,
+            canEdit,
           }
         : undefined,
     );
@@ -156,7 +170,7 @@ export function PadWorkspace({
       setProvider(null);
       setParticipants([]);
     };
-  }, [pad?.id, pad?.slug, locked, requiresSecretCode]);
+  }, [pad?.id, pad?.canonicalPath, locked, requiresOwnerAuth]);
 
   useEffect(() => {
     const closeMenus = () => setShowPresenceMenu(false);
@@ -171,10 +185,11 @@ export function PadWorkspace({
 
   const handleUnlock = async (e: FormEvent) => {
     e.preventDefault();
+    if (!pad) return;
     setUnlockError(null);
     setUnlocking(true);
     try {
-      const res = await unlockPad(slug, unlockPassword);
+      const res = await unlockPad(pad.id, unlockPassword);
       setPad(res.pad);
       setTitleDraft(res.pad.title);
       setIsOwner(res.isOwner);
@@ -189,6 +204,42 @@ export function PadWorkspace({
     }
   };
 
+  const handleRecoverOwnership = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pad) return;
+    setRecoveryError(null);
+    setRecovering(true);
+    try {
+      const res = await recoverPadOwnership(pad.id, recoveryKeyInput);
+      setPad(res.pad);
+      setTitleDraft(res.pad.title);
+      setIsOwner(res.isOwner);
+      setCanEdit(res.canEdit);
+      setSession(res.session);
+      setLocked(false);
+      setRequiresOwnerAuth(false);
+      setRecoveryKeyInput('');
+      setShowRecoveryForm(false);
+      setBannerNotice('Ownership restored for this browser.');
+      setTimeout(() => setBannerNotice(null), 4000);
+    } catch (err) {
+      setRecoveryError(err instanceof Error ? err.message : 'Invalid recovery key.');
+    } finally {
+      setRecovering(false);
+    }
+  };
+
+  const handleSaveShortcut = useCallback(async () => {
+    if (!pad || !canEdit) return;
+    setSaveStatus('saving');
+    try {
+      await forceSavePad(pad.id);
+      setSaveStatus('saved');
+    } catch {
+      // keep existing status
+    }
+  }, [pad, canEdit]);
+
   const commitTitleRename = async () => {
     setEditingTitle(false);
     if (!pad || !isOwner) return;
@@ -198,12 +249,12 @@ export function PadWorkspace({
       return;
     }
     try {
-      const res = await updatePad(pad.slug, { title: clean });
+      const res = await updatePad(pad.id, { title: clean });
       setPad(res.pad);
       setTitleDraft(res.pad.title);
     } catch (err) {
       setTitleDraft(pad.title);
-      setBannerNotice(err instanceof Error ? err.message : 'Unable to rename pad.');
+      setBannerNotice(err instanceof Error ? err.message : 'Unable to rename document.');
     }
   };
 
@@ -220,39 +271,97 @@ export function PadWorkspace({
       <div className="min-h-screen bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
         <div className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 text-center space-y-4">
           <AlertCircle className="w-7 h-7 text-slate-400 mx-auto" />
-          <h1 className="text-base font-semibold">Pad unavailable</h1>
+          <h1 className="text-base font-semibold">Document unavailable</h1>
           <p className="text-xs text-slate-600 dark:text-slate-400">
-            {error || 'This pad could not be found or has expired.'}
+            {error || 'This document could not be loaded.'}
           </p>
           <button
             type="button"
-            onClick={() => onExitToEntry()}
+            onClick={() => onNavigate('/')}
             className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
           >
-            Enter Secret Code
+            Open Root Document (/)
           </button>
         </div>
       </div>
     );
   }
 
-  if (requiresSecretCode) {
+  if (requiresOwnerAuth) {
     return (
-      <div className="min-h-screen bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex items-center justify-center p-6">
-        <div className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 text-center space-y-4">
-          <Lock className="w-7 h-7 text-blue-600 dark:text-blue-400 mx-auto" />
-          <h1 className="text-base font-semibold">Secret code required</h1>
-          <p className="text-xs text-slate-600 dark:text-slate-400">
-            This pad restricts direct link access. Enter its secret code to continue.
-          </p>
+      <div className="min-h-screen bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex flex-col">
+        <header className="flex justify-between items-center px-5 py-4 border-b border-slate-200/80 dark:border-slate-800/80">
           <button
             type="button"
-            onClick={() => onExitToEntry()}
-            className="w-full py-2.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+            onClick={() => onNavigate('/')}
+            className="flex items-center gap-2 text-sm font-semibold"
           >
-            Go to Secret Code Entry
+            <Logo className="w-5 h-5" />
+            <span>OpenPad</span>
           </button>
-        </div>
+          <ThemeToggle />
+        </header>
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 space-y-4">
+            <Lock className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+            <div>
+              <h1 className="text-base font-semibold">This document is private</h1>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                Access to <span className="font-mono">{pad.displayPath}</span> is restricted by its
+                owner. Open an invite link or reclaim ownership using a recovery key.
+              </p>
+            </div>
+
+            {pad.hasOwnerRecoveryKey && (
+              <>
+                {!showRecoveryForm ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryForm(true)}
+                    className="w-full inline-flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                  >
+                    <KeyRound className="w-3.5 h-3.5" />
+                    <span>Recover Owner Access</span>
+                  </button>
+                ) : (
+                  <form onSubmit={handleRecoverOwnership} className="space-y-3 pt-1">
+                    {recoveryError && (
+                      <div
+                        role="alert"
+                        className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300"
+                      >
+                        {recoveryError}
+                      </div>
+                    )}
+                    <input
+                      type="text"
+                      value={recoveryKeyInput}
+                      onChange={(e) => setRecoveryKeyInput(e.target.value)}
+                      placeholder="OPR-XXXXX-XXXXX-XXXXX"
+                      required
+                      className="w-full px-3 py-2 text-xs font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+                    />
+                    <button
+                      type="submit"
+                      disabled={recovering}
+                      className="w-full py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
+                    >
+                      {recovering ? 'Verifying...' : 'Verify Recovery Key'}
+                    </button>
+                  </form>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onNavigate('/')}
+              className="w-full py-2.5 text-xs font-semibold rounded-lg bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white"
+            >
+              Open Root Document (/)
+            </button>
+          </div>
+        </main>
       </div>
     );
   }
@@ -260,54 +369,91 @@ export function PadWorkspace({
   if (locked) {
     return (
       <div className="min-h-screen bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex flex-col">
-        <div className="flex justify-between items-center p-5">
+        <header className="flex justify-between items-center px-5 py-4 border-b border-slate-200/80 dark:border-slate-800/80">
           <button
             type="button"
-            onClick={() => onExitToEntry()}
+            onClick={() => onNavigate('/')}
             className="flex items-center gap-2 text-sm font-semibold"
           >
             <Logo className="w-5 h-5" />
             <span>OpenPad</span>
           </button>
           <ThemeToggle />
-        </div>
+        </header>
         <main className="flex-1 flex items-center justify-center p-6">
-          <form
-            onSubmit={handleUnlock}
-            className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 space-y-4"
-          >
-            <Lock className="w-6 h-6 text-blue-600 dark:text-blue-400" />
-            <div>
-              <h1 className="text-base font-semibold truncate">{pad.title}</h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                Enter the password to open this protected pad.
-              </p>
-            </div>
-            {unlockError && (
-              <div
-                role="alert"
-                className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300"
+          <div className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 space-y-4">
+            <form onSubmit={handleUnlock} className="space-y-4">
+              <Lock className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+              <div>
+                <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
+                  {pad.displayPath}
+                </div>
+                <h1 className="text-base font-semibold truncate mt-0.5">{pad.title}</h1>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                  Enter the document password to unlock this space.
+                </p>
+              </div>
+              {unlockError && (
+                <div
+                  role="alert"
+                  className="px-3 py-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300"
+                >
+                  {unlockError}
+                </div>
+              )}
+              <input
+                type="password"
+                value={unlockPassword}
+                onChange={(e) => setUnlockPassword(e.target.value)}
+                placeholder="Password"
+                autoFocus
+                required
+                className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
+              />
+              <button
+                type="submit"
+                disabled={unlocking}
+                className="w-full py-2.5 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
               >
-                {unlockError}
+                {unlocking ? 'Verifying...' : 'Open Document'}
+              </button>
+            </form>
+
+            {pad.hasOwnerRecoveryKey && (
+              <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
+                {!showRecoveryForm ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowRecoveryForm(true)}
+                    className="text-xs text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                  >
+                    Owner? Recover access with Recovery Key
+                  </button>
+                ) : (
+                  <form onSubmit={handleRecoverOwnership} className="space-y-2.5">
+                    {recoveryError && (
+                      <div className="text-xs text-red-600 dark:text-red-400">{recoveryError}</div>
+                    )}
+                    <input
+                      type="text"
+                      value={recoveryKeyInput}
+                      onChange={(e) => setRecoveryKeyInput(e.target.value)}
+                      placeholder="OPR-XXXXX-XXXXX-XXXXX"
+                      required
+                      className="w-full px-3 py-2 text-xs font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    />
+                    <button
+                      type="submit"
+                      disabled={recovering}
+                      className="w-full py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      {recovering ? 'Verifying...' : 'Verify Recovery Key'}
+                    </button>
+                  </form>
+                )}
               </div>
             )}
-            <input
-              type="password"
-              value={unlockPassword}
-              onChange={(e) => setUnlockPassword(e.target.value)}
-              placeholder="Password"
-              autoFocus
-              required
-              className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 focus:outline-none focus:border-blue-600"
-            />
-            <button
-              type="submit"
-              disabled={unlocking}
-              className="w-full py-2.5 text-sm font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-60"
-            >
-              {unlocking ? 'Verifying...' : 'Open Pad'}
-            </button>
-          </form>
+          </div>
         </main>
       </div>
     );
@@ -352,6 +498,9 @@ export function PadWorkspace({
     setSettingsOpen(true);
   };
 
+  const hasCustomTitle =
+    pad.title !== pad.displayPath && !(pad.canonicalPath === 'root' && pad.title === 'OpenPad');
+
   return (
     <div className="min-h-screen flex flex-col bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
       {/* Minimal Editor Header */}
@@ -361,21 +510,27 @@ export function PadWorkspace({
         }`}
       >
         <div className="max-w-7xl mx-auto px-3 sm:px-6 h-13 flex items-center justify-between gap-3">
-          {/* Left: OpenPad logo + Optional Document Title */}
-          <div className="flex items-center gap-2.5 min-w-0">
+          {/* Left: OpenPad logo + Canonical Path + Optional Title */}
+          <div className="flex items-center gap-2 min-w-0">
             <button
               type="button"
-              onClick={() => openSettings('general')}
-              title="OpenPad"
+              onClick={() => onNavigate('/')}
+              title="Open root pad (/)"
               className="flex items-center gap-2 text-sm font-bold tracking-tight text-slate-900 dark:text-white shrink-0"
             >
               <Logo className="w-5 h-5" />
               <span className="hidden sm:inline">OpenPad</span>
             </button>
 
-            <span className="text-slate-300 dark:text-slate-700 select-none" aria-hidden="true">
-              /
+            <span className="font-mono text-xs text-slate-500 dark:text-slate-400 truncate max-w-[140px] sm:max-w-[240px]">
+              {pad.displayPath}
             </span>
+
+            {hasCustomTitle && !editingTitle && (
+              <span className="text-slate-300 dark:text-slate-700 select-none" aria-hidden="true">
+                ·
+              </span>
+            )}
 
             {editingTitle && isOwner ? (
               <input
@@ -394,20 +549,20 @@ export function PadWorkspace({
                 maxLength={120}
                 className="px-2 py-0.5 text-sm font-medium rounded border border-blue-600 bg-white dark:bg-slate-900 focus:outline-none min-w-[100px] max-w-[220px]"
               />
-            ) : (
+            ) : hasCustomTitle ? (
               <button
                 type="button"
                 onClick={() => {
                   if (isOwner) setEditingTitle(true);
                 }}
                 title={isOwner ? 'Click to rename' : pad.title}
-                className={`text-sm font-medium text-slate-700 dark:text-slate-200 truncate max-w-[140px] sm:max-w-[260px] text-left ${
+                className={`text-sm font-medium text-slate-700 dark:text-slate-200 truncate max-w-[120px] sm:max-w-[220px] text-left ${
                   isOwner ? 'hover:text-slate-900 dark:hover:text-white cursor-text' : 'cursor-default'
                 }`}
               >
                 {pad.title}
               </button>
-            )}
+            ) : null}
           </div>
 
           {/* Right: Save Status, Online Participants, Share, Settings Gear, Theme Toggle */}
@@ -511,6 +666,7 @@ export function PadWorkspace({
               onContentChange={(text) => {
                 latestContentRef.current = { text, html: '' };
               }}
+              onSaveShortcut={handleSaveShortcut}
             />
           ) : (
             <RichTextEditor
@@ -537,7 +693,6 @@ export function PadWorkspace({
         isOwner={isOwner}
         canEdit={canEdit}
         preferences={preferences}
-        knownSecretCode={knownSecretCode}
         liveContent={liveContent}
         onClose={() => setSettingsOpen(false)}
         onPadUpdated={(updated) => {
@@ -545,19 +700,21 @@ export function PadWorkspace({
           setTitleDraft(updated.title);
           if (!isOwner) setCanEdit(updated.allowEditing);
         }}
-        onSecretCodeRegenerated={(newCode) => setKnownSecretCode(newCode)}
+        onOwnershipClaimed={(next) => {
+          setPad(next.pad);
+          setTitleDraft(next.pad.title);
+          setIsOwner(true);
+          setCanEdit(true);
+          setSession(next.session);
+        }}
         onPersonaUpdated={({ displayName, color }) => {
           setSession((prev) => (prev ? { ...prev, displayName, color } : prev));
           provider?.updateIdentity({ name: displayName, color });
         }}
         onPreferencesChange={handlePreferencesChange}
-        onLoggedOut={() => {
-          setSettingsOpen(false);
-          onExitToEntry();
-        }}
         onDeleted={() => {
           setSettingsOpen(false);
-          onExitToEntry('Pad permanently deleted.');
+          resolveDocument();
         }}
       />
     </div>

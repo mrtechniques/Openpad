@@ -102,7 +102,7 @@ export class SocketIOYjsProvider {
   private listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 
   constructor(
-    private slug: string,
+    private canonicalPath: string,
     callbacks: ProviderCallbacks = {},
     initialIdentity?: Partial<AnonymousIdentity> & { role?: SessionRole; canEdit?: boolean },
   ) {
@@ -190,13 +190,14 @@ export class SocketIOYjsProvider {
       this.callbacks.onStatusChange?.('saving');
       this.emitLocal('status', { status: 'connected' });
 
+      const joinTarget = this.canonicalPath === 'root' ? '/' : `/${this.canonicalPath}`;
       this.socket.emit(
         'pad:join',
-        { slug: this.slug },
+        { path: joinTarget },
         (resp: { ok: boolean; error?: string; isOwner?: boolean; canEdit?: boolean }) => {
           if (this.destroyed) return;
           if (!resp?.ok) {
-            this.callbacks.onError?.(resp?.error || 'Unable to join pad session.');
+            this.callbacks.onError?.(resp?.error || 'Unable to join collaborative session.');
             return;
           }
 
@@ -283,7 +284,7 @@ export class SocketIOYjsProvider {
     this.socket.on('pad:access-revoked', (payload: { error?: string }) => {
       if (this.destroyed) return;
       this.callbacks.onAccessRevoked?.(
-        payload?.error || 'Access to this pad was restricted by the owner.',
+        payload?.error || 'Access to this document was restricted by the owner.',
       );
     });
 

@@ -14,7 +14,6 @@ import {
   KeyRound,
   Link2,
   Lock,
-  LogOut,
   Monitor,
   Moon,
   Palette,
@@ -45,9 +44,10 @@ import {
   deletePad,
   fetchSnapshots,
   forceSavePad,
-  logoutSession,
-  manageCollaboratorCode,
-  regenerateSecretCode,
+  generateOwnerRecoveryKey,
+  manageInviteLink,
+  recoverPadOwnership,
+  resetAnonymousSession,
   restoreSnapshot,
   updatePad,
   updateSessionPersona,
@@ -75,14 +75,12 @@ interface SettingsDrawerProps {
   isOwner: boolean;
   canEdit: boolean;
   preferences: EditorPreferences;
-  knownSecretCode: string | null;
   liveContent: { text: string; html: string };
   onClose: () => void;
   onPadUpdated: (pad: PadMetadata) => void;
-  onSecretCodeRegenerated: (newCode: string) => void;
+  onOwnershipClaimed: (next: { pad: PadMetadata; session: AnonymousSessionInfo }) => void;
   onPersonaUpdated: (next: { displayName: string; color: string }) => void;
   onPreferencesChange: (next: EditorPreferences) => void;
-  onLoggedOut: () => void;
   onDeleted: () => void;
 }
 
@@ -223,14 +221,12 @@ export function SettingsDrawer({
   isOwner,
   canEdit,
   preferences,
-  knownSecretCode,
   liveContent,
   onClose,
   onPadUpdated,
-  onSecretCodeRegenerated,
+  onOwnershipClaimed,
   onPersonaUpdated,
   onPreferencesChange,
-  onLoggedOut,
   onDeleted,
 }: SettingsDrawerProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab);
@@ -240,9 +236,12 @@ export function SettingsDrawer({
   // General state
   const [titleInput, setTitleInput] = useState(pad.title);
   const [savingTitle, setSavingTitle] = useState(false);
-  const [confirmRegen, setConfirmRegen] = useState(false);
-  const [regenerating, setRegenerating] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [generatedRecoveryKey, setGeneratedRecoveryKey] = useState<string | null>(null);
+  const [generatingKey, setGeneratingKey] = useState(false);
+  const [claimKeyInput, setClaimKeyInput] = useState('');
+  const [claimingOwner, setClaimingOwner] = useState(false);
+  const [resettingSession, setResettingSession] = useState(false);
 
   // Privacy state
   const [visibilityDraft, setVisibilityDraft] = useState<PadVisibility>(pad.visibility);
@@ -250,9 +249,10 @@ export function SettingsDrawer({
   const [showPassword, setShowPassword] = useState(false);
   const [savingPrivacy, setSavingPrivacy] = useState(false);
 
-  // Sharing / Collaborator code state
-  const [collaboratorCode, setCollaboratorCode] = useState<string | null>(null);
-  const [managingCollabCode, setManagingCollabCode] = useState(false);
+  // Sharing / Invite link state
+  const [inviteToken, setInviteToken] = useState<string | null>(null);
+  const [invitePermission, setInvitePermission] = useState<'READ' | 'EDIT'>('EDIT');
+  const [managingInvite, setManagingInvite] = useState(false);
 
   // Persona state
   const [displayNameDraft, setDisplayNameDraft] = useState(session?.displayName || '');
@@ -279,7 +279,6 @@ export function SettingsDrawer({
     setActiveTab(initialTab);
     setError(null);
     setNotice(null);
-    setConfirmRegen(false);
     setConfirmDelete(false);
     setConfirmRestoreId(null);
   }, [open, initialTab]);
@@ -298,7 +297,7 @@ export function SettingsDrawer({
   const loadSnapshots = useCallback(async () => {
     setLoadingSnapshots(true);
     try {
-      const res = await fetchSnapshots(pad.slug);
+      const res = await fetchSnapshots(pad.id);
       setSnapshots(res.snapshots);
       if (res.snapshots.length > 0) {
         setSelectedSnapshotId((prev) =>
@@ -310,7 +309,7 @@ export function SettingsDrawer({
     } finally {
       setLoadingSnapshots(false);
     }
-  }, [pad.slug]);
+  }, [pad.id]);
 
   useEffect(() => {
     if (open && activeTab === 'history') {
@@ -352,40 +351,74 @@ export function SettingsDrawer({
     { id: 'sharing', label: 'Sharing', icon: <Share2 className="w-4 h-4" /> },
     { id: 'history', label: 'Version History', icon: <History className="w-4 h-4" /> },
     { id: 'export', label: 'Export', icon: <Download className="w-4 h-4" /> },
-    { id: 'lifetime', label: 'Document Lifetime', icon: <Clock className="w-4 h-4" /> },
+    { id: 'lifetime', label: 'Document Expiration', icon: <Clock className="w-4 h-4" /> },
     { id: 'appearance', label: 'Appearance', icon: <Palette className="w-4 h-4" /> },
     { id: 'danger', label: 'Danger Zone', icon: <Trash2 className="w-4 h-4" /> },
   ];
 
-  const shareUrl = `${window.location.origin}/p/${pad.slug}`;
+  const documentUrl = `${window.location.origin}${pad.displayPath}`;
+  const inviteUrl = inviteToken ? `${documentUrl}?invite=${encodeURIComponent(inviteToken)}` : null;
 
   const handleRename = async () => {
     setSavingTitle(true);
     setError(null);
     try {
-      const res = await updatePad(pad.slug, { title: titleInput.trim() || 'Untitled Pad' });
+      const res = await updatePad(pad.id, { title: titleInput.trim() || pad.displayPath });
       onPadUpdated(res.pad);
       flashNotice('Document renamed.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to rename pad.');
+      setError(err instanceof Error ? err.message : 'Unable to rename document.');
     } finally {
       setSavingTitle(false);
     }
   };
 
-  const handleRegenerateCode = async () => {
-    setRegenerating(true);
+  const handleGenerateRecoveryKey = async () => {
+    setGeneratingKey(true);
     setError(null);
     try {
-      const res = await regenerateSecretCode(pad.slug);
-      onSecretCodeRegenerated(res.secretCode);
+      const res = await generateOwnerRecoveryKey(pad.id);
+      setGeneratedRecoveryKey(res.recoveryKey);
       onPadUpdated(res.pad);
-      setConfirmRegen(false);
-      flashNotice('New secret code generated. Save it now — the previous code is invalid.');
+      flashNotice('Owner Recovery Key generated. Save it safely — it will not be shown again.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to regenerate secret code.');
+      setError(err instanceof Error ? err.message : 'Unable to generate recovery key.');
     } finally {
-      setRegenerating(false);
+      setGeneratingKey(false);
+    }
+  };
+
+  const handleClaimOwnership = async () => {
+    if (!claimKeyInput.trim()) return;
+    setClaimingOwner(true);
+    setError(null);
+    try {
+      const res = await recoverPadOwnership(pad.id, claimKeyInput);
+      onOwnershipClaimed({ pad: res.pad, session: res.session });
+      setClaimKeyInput('');
+      flashNotice('Owner access restored for this browser.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid recovery key.');
+    } finally {
+      setClaimingOwner(false);
+    }
+  };
+
+  const handleResetPersona = async () => {
+    setResettingSession(true);
+    setError(null);
+    try {
+      const res = await resetAnonymousSession();
+      onPersonaUpdated({
+        displayName: res.session.displayName,
+        color: res.session.color,
+      });
+      setDisplayNameDraft(res.session.displayName);
+      flashNotice(`New anonymous identity assigned: ${res.session.displayName}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to reset session.');
+    } finally {
+      setResettingSession(false);
     }
   };
 
@@ -402,7 +435,7 @@ export function SettingsDrawer({
 
     setSavingPrivacy(true);
     try {
-      const res = await updatePad(pad.slug, {
+      const res = await updatePad(pad.id, {
         visibility: visibilityDraft,
         password: passwordDraft || undefined,
         disablePassword: visibilityDraft !== 'PASSWORD_PROTECTED',
@@ -421,7 +454,7 @@ export function SettingsDrawer({
     setSavingPrivacy(true);
     setError(null);
     try {
-      const res = await updatePad(pad.slug, {
+      const res = await updatePad(pad.id, {
         visibility: 'UNLISTED',
         disablePassword: true,
       });
@@ -448,7 +481,7 @@ export function SettingsDrawer({
   ) => {
     setError(null);
     try {
-      const res = await updatePad(pad.slug, patch);
+      const res = await updatePad(pad.id, patch);
       onPadUpdated(res.pad);
       flashNotice(successMessage);
     } catch (err) {
@@ -456,13 +489,19 @@ export function SettingsDrawer({
     }
   };
 
-  const handleLogout = async () => {
-    try {
-      await logoutSession();
-      onLoggedOut();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to end session.');
+  const handleNativeShare = async () => {
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: pad.title,
+          url: documentUrl,
+        });
+        return;
+      } catch {
+        // user cancelled or unavailable, fallback to copy
+      }
     }
+    copyText(documentUrl, 'share-url');
   };
 
   return (
@@ -475,10 +514,11 @@ export function SettingsDrawer({
       <div className="w-full max-w-4xl h-full bg-white dark:bg-slate-900 border-l border-slate-200 dark:border-slate-800 shadow-2xl flex flex-col">
         {/* Top Drawer Header */}
         <div className="flex items-center justify-between px-5 sm:px-6 py-4 border-b border-slate-200 dark:border-slate-800">
-          <div>
+          <div className="min-w-0">
             <h2 className="text-base font-semibold text-slate-900 dark:text-white">Settings</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              {pad.title} · {isOwner ? 'Owner session' : canEdit ? 'Collaborator' : 'Read-only'}
+            <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+              <span className="font-mono">{pad.displayPath}</span> ·{' '}
+              {isOwner ? 'Owner session' : canEdit ? 'Collaborator' : 'Read-only'}
             </p>
           </div>
           <button
@@ -493,7 +533,6 @@ export function SettingsDrawer({
 
         {/* Body: Sidebar + Active Section */}
         <div className="flex-1 min-h-0 flex flex-col md:flex-row">
-          {/* Sidebar Navigation (horizontal scroll on mobile, vertical sidebar on desktop) */}
           <nav
             aria-label="Settings sections"
             className="md:w-60 shrink-0 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 p-2 sm:p-3 flex md:flex-col gap-1 overflow-x-auto md:overflow-y-auto"
@@ -552,7 +591,7 @@ export function SettingsDrawer({
                 <div>
                   <h3 className="text-base font-semibold text-slate-900 dark:text-white">General</h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Manage document identity, secret key, and your active anonymous session.
+                    Document metadata, canonical URL path, anonymous session, and owner recovery.
                   </p>
                 </div>
 
@@ -561,7 +600,7 @@ export function SettingsDrawer({
                     htmlFor="general-title"
                     className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                   >
-                    Document name
+                    Document title
                   </label>
                   <div className="flex items-center gap-2">
                     <input
@@ -588,15 +627,15 @@ export function SettingsDrawer({
 
                 <div className="grid sm:grid-cols-2 gap-4 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 text-xs">
                   <div>
-                    <span className="text-slate-500 dark:text-slate-400 block">Document ID</span>
+                    <span className="text-slate-500 dark:text-slate-400 block">URL Path</span>
                     <span className="font-mono text-slate-800 dark:text-slate-200 mt-0.5 block break-all">
-                      {pad.id}
+                      {pad.displayPath}
                     </span>
                   </div>
                   <div>
-                    <span className="text-slate-500 dark:text-slate-400 block">Sharing slug</span>
-                    <span className="font-mono text-slate-800 dark:text-slate-200 mt-0.5 block">
-                      {pad.slug}
+                    <span className="text-slate-500 dark:text-slate-400 block">Document ID</span>
+                    <span className="font-mono text-slate-800 dark:text-slate-200 mt-0.5 block break-all">
+                      {pad.id}
                     </span>
                   </div>
                   <div>
@@ -613,97 +652,111 @@ export function SettingsDrawer({
                   </div>
                 </div>
 
-                {/* Secret Code Management */}
-                {isOwner && (
+                {/* Owner Recovery Key */}
+                {isOwner ? (
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
                     <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white">
                       <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                      <span>Owner Secret Code</span>
+                      <span>Owner Recovery Key</span>
                     </div>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      Ownership is tied to your browser cookie. Generate a recovery key if you want
+                      to reclaim owner controls from another browser or after clearing cookies.
+                    </p>
 
-                    {knownSecretCode ? (
+                    {generatedRecoveryKey && (
                       <div className="flex items-center gap-2">
                         <input
                           type="text"
                           readOnly
-                          value={knownSecretCode}
+                          value={generatedRecoveryKey}
                           className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
                         />
                         <button
                           type="button"
-                          onClick={() => copyText(knownSecretCode, 'owner-code')}
+                          onClick={() => copyText(generatedRecoveryKey, 'recovery-key')}
                           className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
                         >
-                          {copiedKey === 'owner-code' ? (
+                          {copiedKey === 'recovery-key' ? (
                             <Check className="w-3.5 h-3.5 text-emerald-600" />
                           ) : (
                             <Copy className="w-3.5 h-3.5" />
                           )}
-                          <span>{copiedKey === 'owner-code' ? 'Copied' : 'Copy'}</span>
+                          <span>{copiedKey === 'recovery-key' ? 'Copied' : 'Copy'}</span>
                         </button>
                       </div>
-                    ) : (
-                      <p className="text-xs text-slate-500 dark:text-slate-400">
-                        Your secret code is stored only as a cryptographic hash and cannot be viewed
-                        again after your initial creation session. You can regenerate a new code
-                        below if needed.
-                      </p>
                     )}
 
-                    {!confirmRegen ? (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmRegen(true)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        <span>Regenerate Secret Code</span>
-                      </button>
-                    ) : (
-                      <div className="p-3 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 space-y-2.5">
-                        <p className="text-xs text-amber-900 dark:text-amber-200">
-                          Regenerating immediately invalidates the old secret code and signs out
-                          other sessions. Anyone returning later must use the new secret code.
-                        </p>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={handleRegenerateCode}
-                            disabled={regenerating}
-                            className="px-3 py-1.5 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
-                          >
-                            {regenerating ? 'Regenerating...' : 'Confirm Regenerate'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmRegen(false)}
-                            className="px-3 py-1.5 text-xs text-slate-600 dark:text-slate-300"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={handleGenerateRecoveryKey}
+                      disabled={generatingKey}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>
+                        {generatingKey
+                          ? 'Generating...'
+                          : pad.hasOwnerRecoveryKey
+                            ? 'Rotate Recovery Key'
+                            : 'Generate Recovery Key'}
+                      </span>
+                    </button>
                   </div>
+                ) : (
+                  pad.hasOwnerRecoveryKey && (
+                    <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
+                      <div className="flex items-center gap-2 text-sm font-medium text-slate-900 dark:text-white">
+                        <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                        <span>Claim Ownership</span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        If you created this document and lost your browser session, enter your
+                        Owner Recovery Key to restore administrative controls.
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          value={claimKeyInput}
+                          onChange={(e) => setClaimKeyInput(e.target.value)}
+                          placeholder="OPR-XXXXX-XXXXX-XXXXX"
+                          className="flex-1 min-w-0 px-3 py-2 text-xs font-mono uppercase rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleClaimOwnership}
+                          disabled={claimingOwner || !claimKeyInput.trim()}
+                          className="px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
+                        >
+                          {claimingOwner ? 'Verifying...' : 'Claim'}
+                        </button>
+                      </div>
+                    </div>
+                  )
                 )}
 
-                {/* End Session / Log out */}
+                {/* Anonymous Session Identity Reset */}
                 <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
                   <div>
                     <div className="text-sm font-medium text-slate-900 dark:text-white">
-                      End session
+                      Anonymous session identity
                     </div>
                     <div className="text-xs text-slate-500 dark:text-slate-400">
-                      Lock this browser and return to the secret-code entry screen.
+                      Signed in anonymously as{' '}
+                      <span className="font-medium text-slate-700 dark:text-slate-200">
+                        {session?.displayName || 'Guest'}
+                      </span>
+                      . Rotate to generate a new random persona.
                     </div>
                   </div>
                   <button
                     type="button"
-                    onClick={handleLogout}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                    onClick={handleResetPersona}
+                    disabled={resettingSession}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 disabled:opacity-50"
                   >
-                    <LogOut className="w-3.5 h-3.5" />
-                    <span>Log out</span>
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>{resettingSession ? 'Rotating...' : 'New Identity'}</span>
                   </button>
                 </div>
               </div>
@@ -717,8 +770,8 @@ export function SettingsDrawer({
                     Privacy &amp; Access
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Control who can reach this pad. Changes apply immediately on the server and
-                    WebSocket connections.
+                    Control who can open <span className="font-mono">{pad.displayPath}</span>.
+                    Changes enforce immediately on REST APIs and WebSocket rooms.
                   </p>
                 </div>
 
@@ -726,27 +779,27 @@ export function SettingsDrawer({
                   {(
                     [
                       {
-                        mode: 'PRIVATE',
-                        title: 'Private',
-                        desc: 'Only people with valid secret-code authorization can open this pad. Never listed.',
-                        icon: <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
-                      },
-                      {
                         mode: 'UNLISTED',
                         title: 'Unlisted',
-                        desc: 'Not publicly discoverable or indexed. Accessible via sharing link when enabled.',
+                        desc: 'Default URL-based access. Anyone with this exact URL path can open and collaborate.',
                         icon: <Link2 className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
                       },
                       {
                         mode: 'PUBLIC',
                         title: 'Public',
-                        desc: 'Content may be publicly accessible to anyone with the pad route. Never exposes secret codes.',
+                        desc: 'Openly accessible via this URL path according to your editing permissions.',
                         icon: <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+                      },
+                      {
+                        mode: 'PRIVATE',
+                        title: 'Private',
+                        desc: 'Restricted strictly to the document owner and explicit invite links.',
+                        icon: <KeyRound className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
                       },
                       {
                         mode: 'PASSWORD_PROTECTED',
                         title: 'Password Protected',
-                        desc: 'Requires a separate Argon2id-hashed password before granting document access.',
+                        desc: 'Requires an Argon2id-verified password before granting access to the URL.',
                         icon: <Lock className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
                       },
                     ] as const
@@ -777,8 +830,9 @@ export function SettingsDrawer({
 
                 {visibilityDraft === 'PUBLIC' && (
                   <div className="p-3.5 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
-                    Public mode allows anyone accessing this document URL to view its contents
-                    according to your editing permissions. Your owner secret code remains private.
+                    Public mode allows anyone visiting <span className="font-mono">{pad.displayPath}</span>{' '}
+                    to view its contents. Owner administrative controls remain protected by your
+                    owner cookie.
                   </div>
                 )}
 
@@ -790,7 +844,7 @@ export function SettingsDrawer({
                     >
                       {pad.hasPassword
                         ? 'Change password (leave blank to keep existing)'
-                        : 'Set separate document password'}
+                        : 'Set document password'}
                     </label>
                     <div className="relative">
                       <input
@@ -841,24 +895,6 @@ export function SettingsDrawer({
                     </button>
                   </div>
                 )}
-
-                <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                  <div className="font-semibold text-slate-900 dark:text-white">
-                    How OpenPad credentials differ
-                  </div>
-                  <p>
-                    <strong>Secret Code:</strong> Your primary key entered on the welcome screen.
-                    The owner secret code grants full administrative and editing control.
-                  </p>
-                  <p>
-                    <strong>Sharing Link:</strong> A convenience URL for collaborators. It never
-                    grants owner controls like deletion, history restore, or changing privacy.
-                  </p>
-                  <p>
-                    <strong>Separate Password:</strong> An additional Argon2id-hashed gate required
-                    when opening a Password Protected sharing link.
-                  </p>
-                </div>
               </div>
             )}
 
@@ -870,7 +906,8 @@ export function SettingsDrawer({
                     Editor Settings
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Configure writing mode, typography, counters, and focus preferences.
+                    Switch between Plain Text and Rich Text while preserving content, and tune
+                    writing ergonomics.
                   </p>
                 </div>
 
@@ -895,7 +932,7 @@ export function SettingsDrawer({
                           Plain Text
                         </div>
                         <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                          Distraction-free, no toolbar
+                          Dontpad-style clean writing
                         </div>
                       </button>
                       <button
@@ -939,8 +976,8 @@ export function SettingsDrawer({
                       }
                       className="w-full px-3 py-2 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
                     >
-                      <option value="sans">Clean Sans (Plus Jakarta Sans)</option>
                       <option value="mono">Monospace (JetBrains Mono)</option>
+                      <option value="sans">Clean Sans (Plus Jakarta Sans)</option>
                       <option value="serif">Editorial Serif</option>
                     </select>
                   </div>
@@ -1068,7 +1105,7 @@ export function SettingsDrawer({
                   <button
                     type="button"
                     onClick={async () => {
-                      await forceSavePad(pad.slug);
+                      await forceSavePad(pad.id);
                       flashNotice('Document saved.');
                     }}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
@@ -1095,8 +1132,8 @@ export function SettingsDrawer({
                 {isOwner && (
                   <div className="divide-y divide-slate-100 dark:divide-slate-800 border-t border-b border-slate-100 dark:border-slate-800">
                     <ToggleRow
-                      label="Enable collaboration"
-                      description="Allow other authorized participants to connect and sync in real time."
+                      label="Enable real-time collaboration"
+                      description="Allow other authorized participants to connect and sync simultaneously."
                       checked={pad.collaborationEnabled}
                       onChange={(v) =>
                         handleServerToggle(
@@ -1107,12 +1144,12 @@ export function SettingsDrawer({
                     />
                     <ToggleRow
                       label="Allow collaborator editing"
-                      description="When turned off, collaborators have read-only access enforced by the server."
+                      description="When turned off, visitors have read-only access enforced by the server."
                       checked={pad.allowEditing}
                       onChange={(v) =>
                         handleServerToggle(
                           { allowEditing: v },
-                          v ? 'Collaborators can now edit.' : 'Collaborators set to read-only mode.',
+                          v ? 'Visitors can now edit.' : 'Visitors set to read-only mode.',
                         )
                       }
                     />
@@ -1199,7 +1236,7 @@ export function SettingsDrawer({
                               try {
                                 await updateSessionPersona({ color: c });
                               } catch {
-                                // ignore if link guest without DB session
+                                // ignore
                               }
                               onPersonaUpdated({ displayName: name, color: c });
                             }}
@@ -1224,26 +1261,26 @@ export function SettingsDrawer({
                 <div>
                   <h3 className="text-base font-semibold text-slate-900 dark:text-white">Sharing</h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Share access safely. Sharing links never expose owner management controls.
+                    Share this document URL with collaborators. Links never grant owner controls.
                   </p>
                 </div>
 
-                {/* Sharing URL */}
+                {/* Document URL */}
                 <div className="space-y-2">
                   <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Sharing URL
+                    Document URL
                   </span>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <input
                       type="text"
                       readOnly
-                      value={shareUrl}
+                      value={documentUrl}
                       onClick={(e) => e.currentTarget.select()}
-                      className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                      className="flex-1 min-w-[200px] px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
                     />
                     <button
                       type="button"
-                      onClick={() => copyText(shareUrl, 'share-url')}
+                      onClick={() => copyText(documentUrl, 'share-url')}
                       className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 hover:bg-blue-700 text-white whitespace-nowrap"
                     >
                       {copiedKey === 'share-url' ? (
@@ -1253,6 +1290,16 @@ export function SettingsDrawer({
                       )}
                       <span>{copiedKey === 'share-url' ? 'Copied' : 'Copy URL'}</span>
                     </button>
+                    {typeof navigator !== 'undefined' && typeof navigator.share === 'function' && (
+                      <button
+                        type="button"
+                        onClick={handleNativeShare}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        <span>Share</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1262,8 +1309,8 @@ export function SettingsDrawer({
                       label="Enable link-based access"
                       description={
                         pad.visibility === 'PRIVATE'
-                          ? 'Pad is currently Private. Switch to Unlisted, Public, or Password Protected in Privacy & Access for links to work.'
-                          : 'Allow visitors with this URL to open the pad.'
+                          ? 'Document is Private. Switch to Unlisted, Public, or Password Protected in Privacy & Access for open links.'
+                          : 'Allow visitors opening this URL to access the document.'
                       }
                       checked={pad.linkAccessEnabled && pad.visibility !== 'PRIVATE'}
                       disabled={pad.visibility === 'PRIVATE'}
@@ -1275,123 +1322,104 @@ export function SettingsDrawer({
                       }
                     />
                     <ToggleRow
-                      label="Link editing access"
-                      description="Turn off to restrict collaborators to read-only access."
+                      label="Allow editing via link"
+                      description="Turn off to restrict visitors to read-only access."
                       checked={pad.allowEditing}
                       onChange={(v) =>
                         handleServerToggle(
                           { allowEditing: v },
-                          v ? 'Collaborators can edit.' : 'Collaborators set to read-only.',
+                          v ? 'Visitors can edit.' : 'Visitors set to read-only.',
                         )
                       }
                     />
                   </div>
                 )}
 
-                {/* Collaborator Secret Code */}
+                {/* Invite Links (for Private documents or controlled permissions) */}
                 {isOwner && (
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-3">
                     <div className="text-sm font-medium text-slate-900 dark:text-white">
-                      Collaborator Secret Code
+                      Private Invite Link
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400">
-                      Create a separate code collaborators can enter on the OpenPad welcome screen
-                      without exposing owner permissions.
+                      Generate a temporary invite link with explicit Read or Edit access — ideal when
+                      the document is set to Private.
                     </p>
 
-                    {collaboratorCode && (
-                      <div className="flex items-center gap-2">
-                        <input
-                          type="text"
-                          readOnly
-                          value={collaboratorCode}
-                          className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => copyText(collaboratorCode, 'collab-code')}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700"
-                        >
-                          {copiedKey === 'collab-code' ? (
-                            <Check className="w-3.5 h-3.5 text-emerald-600" />
-                          ) : (
-                            <Copy className="w-3.5 h-3.5" />
-                          )}
-                          <span>{copiedKey === 'collab-code' ? 'Copied' : 'Copy'}</span>
-                        </button>
-                      </div>
-                    )}
-
                     <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="Invite permission"
+                        value={invitePermission}
+                        onChange={(e) => setInvitePermission(e.target.value as 'READ' | 'EDIT')}
+                        className="px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950"
+                      >
+                        <option value="EDIT">Can Edit</option>
+                        <option value="READ">Read Only</option>
+                      </select>
+
                       <button
                         type="button"
-                        disabled={managingCollabCode}
+                        disabled={managingInvite}
                         onClick={async () => {
-                          setManagingCollabCode(true);
+                          setManagingInvite(true);
                           try {
-                            const res = await manageCollaboratorCode(pad.slug, 'generate');
-                            setCollaboratorCode(res.collaboratorCode);
-                            onPadUpdated(res.pad);
-                            flashNotice('Collaborator secret code generated.');
+                            const res = await manageInviteLink(pad.id, 'generate', invitePermission);
+                            setInviteToken(res.inviteToken);
+                            flashNotice('Invite link generated (valid for 7 days).');
                           } catch (err) {
                             setError(err instanceof Error ? err.message : 'Failed.');
                           } finally {
-                            setManagingCollabCode(false);
+                            setManagingInvite(false);
                           }
                         }}
                         className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800"
                       >
-                        {pad.hasCollaboratorCode
-                          ? 'Regenerate Collaborator Code'
-                          : 'Generate Collaborator Code'}
+                        Generate Invite Link
                       </button>
 
-                      {pad.hasCollaboratorCode && (
-                        <button
-                          type="button"
-                          disabled={managingCollabCode}
-                          onClick={async () => {
-                            setManagingCollabCode(true);
-                            try {
-                              const res = await manageCollaboratorCode(pad.slug, 'revoke');
-                              setCollaboratorCode(null);
-                              onPadUpdated(res.pad);
-                              flashNotice('Collaborator secret code revoked.');
-                            } catch (err) {
-                              setError(err instanceof Error ? err.message : 'Failed.');
-                            } finally {
-                              setManagingCollabCode(false);
-                            }
-                          }}
-                          className="px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
-                        >
-                          Revoke Code
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {isOwner && knownSecretCode && (
-                  <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 space-y-2">
-                    <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Owner Secret Code (keep private)
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        readOnly
-                        value={knownSecretCode}
-                        className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-                      />
                       <button
                         type="button"
-                        onClick={() => copyText(knownSecretCode, 'sharing-owner-code')}
-                        className="px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700"
+                        disabled={managingInvite}
+                        onClick={async () => {
+                          setManagingInvite(true);
+                          try {
+                            await manageInviteLink(pad.id, 'revoke');
+                            setInviteToken(null);
+                            flashNotice('All invite links revoked.');
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Failed.');
+                          } finally {
+                            setManagingInvite(false);
+                          }
+                        }}
+                        className="px-3 py-2 text-xs font-medium text-red-600 dark:text-red-400 hover:underline"
                       >
-                        {copiedKey === 'sharing-owner-code' ? 'Copied' : 'Copy'}
+                        Revoke All Invites
                       </button>
                     </div>
+
+                    {inviteUrl && (
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={inviteUrl}
+                          className="flex-1 min-w-0 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => copyText(inviteUrl, 'invite-url')}
+                          className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700"
+                        >
+                          {copiedKey === 'invite-url' ? (
+                            <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          <span>{copiedKey === 'invite-url' ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1414,7 +1442,7 @@ export function SettingsDrawer({
                       type="button"
                       onClick={async () => {
                         try {
-                          const res = await createManualSnapshot(pad.slug, 'Manual checkpoint');
+                          const res = await createManualSnapshot(pad.id, 'Manual checkpoint');
                           setSnapshots((prev) => [res.snapshot, ...prev]);
                           setSelectedSnapshotId(res.snapshot.id);
                           flashNotice(`Saved snapshot v${res.snapshot.version}.`);
@@ -1494,7 +1522,7 @@ export function SettingsDrawer({
                                     setRestoring(true);
                                     try {
                                       const res = await restoreSnapshot(
-                                        pad.slug,
+                                        pad.id,
                                         selectedSnapshot.id,
                                       );
                                       setConfirmRestoreId(null);
@@ -1644,15 +1672,15 @@ export function SettingsDrawer({
               </div>
             )}
 
-            {/* 8. DOCUMENT LIFETIME */}
+            {/* 8. DOCUMENT EXPIRATION */}
             {activeTab === 'lifetime' && (
               <div className="space-y-5">
                 <div>
                   <h3 className="text-base font-semibold text-slate-900 dark:text-white">
-                    Document Lifetime
+                    Document Expiration
                   </h3>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                    Expired pads and all associated snapshots are automatically purged by the
+                    Expired documents and all associated snapshots are automatically purged by the
                     server.
                   </p>
                 </div>
@@ -1666,7 +1694,7 @@ export function SettingsDrawer({
 
                 {pad.expiresAt && (
                   <div className="p-3.5 rounded-lg border border-amber-200 dark:border-amber-900/50 bg-amber-50/70 dark:bg-amber-950/30 text-xs text-amber-900 dark:text-amber-200">
-                    This pad is scheduled to expire permanently on{' '}
+                    This document is scheduled to expire permanently on{' '}
                     <span className="font-semibold tabular-nums">
                       {new Date(pad.expiresAt).toLocaleString()}
                     </span>
@@ -1730,7 +1758,7 @@ export function SettingsDrawer({
                             expirationDraft === 'custom' && customDateDraft
                               ? new Date(customDateDraft).toISOString()
                               : null;
-                          const res = await updatePad(pad.slug, {
+                          const res = await updatePad(pad.id, {
                             expiration: expirationDraft,
                             customExpiresAt: customIso,
                           });
@@ -1746,7 +1774,7 @@ export function SettingsDrawer({
                       }}
                       className="px-4 py-2 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white disabled:opacity-50"
                     >
-                      {savingLifetime ? 'Updating...' : 'Apply Lifetime Rule'}
+                      {savingLifetime ? 'Updating...' : 'Apply Expiration Rule'}
                     </button>
                   </div>
                 )}
@@ -1883,8 +1911,7 @@ export function SettingsDrawer({
 
                 {!isOwner ? (
                   <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300">
-                    Only the pad owner authenticated with the owner secret code can delete this
-                    document.
+                    Only the document owner can delete this document permanently.
                   </div>
                 ) : !confirmDelete ? (
                   <div className="p-4 rounded-xl border border-red-200 dark:border-red-900/60 flex items-center justify-between gap-4">
@@ -1893,7 +1920,8 @@ export function SettingsDrawer({
                         Delete document permanently
                       </div>
                       <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                        Deletes this pad, all snapshots, document updates, and active sessions.
+                        Deletes <span className="font-mono">{pad.displayPath}</span>, all snapshots,
+                        and active sessions.
                       </div>
                     </div>
                     <button
@@ -1910,8 +1938,8 @@ export function SettingsDrawer({
                     <div className="flex items-start gap-2.5 text-xs text-red-800 dark:text-red-200">
                       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                       <span>
-                        Confirm permanent deletion of &ldquo;{pad.title}&rdquo;. All snapshots and
-                        collaborator sessions will be erased immediately.
+                        Confirm permanent deletion of <span className="font-mono">{pad.displayPath}</span>.
+                        All snapshots and edits will be erased immediately.
                       </span>
                     </div>
                     <div className="flex items-center justify-end gap-2">
@@ -1928,10 +1956,12 @@ export function SettingsDrawer({
                         onClick={async () => {
                           setDeleting(true);
                           try {
-                            await deletePad(pad.slug);
+                            await deletePad(pad.id);
                             onDeleted();
                           } catch (err) {
-                            setError(err instanceof Error ? err.message : 'Unable to delete pad.');
+                            setError(
+                              err instanceof Error ? err.message : 'Unable to delete document.',
+                            );
                             setDeleting(false);
                           }
                         }}

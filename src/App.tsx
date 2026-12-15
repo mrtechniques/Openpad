@@ -1,110 +1,84 @@
-import { Loader2 } from 'lucide-react';
+import { AlertCircle } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
-import type { AnonymousSessionInfo, PadMetadata } from '../shared/types.ts';
-import { EntryScreen } from './components/EntryScreen.tsx';
+import { parseCanonicalPath } from '../shared/path.ts';
+import { Logo } from './components/Logo.tsx';
 import { PadWorkspace } from './components/PadWorkspace.tsx';
-import { fetchCurrentSession } from './lib/api.ts';
+import { ThemeToggle } from './components/ThemeToggle.tsx';
 
-function parsePadSlug(pathname: string): string | null {
-  const match = pathname.match(/^\/p\/([A-Za-z0-9_-]{6,32})\/?$/);
-  return match ? match[1] : null;
+function readUrlState(): {
+  pathname: string;
+  inviteToken?: string;
+} {
+  const params = new URLSearchParams(window.location.search);
+  const invite = params.get('invite')?.trim() || undefined;
+  return {
+    pathname: window.location.pathname,
+    inviteToken: invite,
+  };
 }
 
 export default function App() {
-  const [slugRoute, setSlugRoute] = useState<string | null>(() =>
-    parsePadSlug(window.location.pathname),
-  );
-  const [bootstrapping, setBootstrapping] = useState<boolean>(() => !parsePadSlug(window.location.pathname));
-  const [activePad, setActivePad] = useState<PadMetadata | null>(null);
-  const [activeSession, setActiveSession] = useState<AnonymousSessionInfo | null>(null);
-  const [justCreatedSecret, setJustCreatedSecret] = useState<string | null>(null);
-  const [entryError, setEntryError] = useState<string | null>(null);
+  const [urlState, setUrlState] = useState(readUrlState);
 
   useEffect(() => {
     const onPopState = () => {
-      setSlugRoute(parsePadSlug(window.location.pathname));
+      setUrlState(readUrlState());
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  // Restore authenticated session on refresh when visiting /
-  useEffect(() => {
-    if (slugRoute) {
-      setBootstrapping(false);
-      return;
+  const navigateTo = useCallback((nextPath: string) => {
+    const normalized = nextPath.startsWith('/') ? nextPath : `/${nextPath}`;
+    if (window.location.pathname !== normalized || window.location.search) {
+      window.history.pushState({}, '', normalized);
     }
-
-    let cancelled = false;
-    fetchCurrentSession()
-      .then((res) => {
-        if (cancelled) return;
-        if (res.authenticated && res.pad && res.session) {
-          setActivePad(res.pad);
-          setActiveSession(res.session);
-          window.history.replaceState({}, '', `/p/${res.pad.slug}`);
-          setSlugRoute(res.pad.slug);
-        }
-      })
-      .catch(() => {
-        // stay on entry screen
-      })
-      .finally(() => {
-        if (!cancelled) setBootstrapping(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [slugRoute]);
-
-  const handleAuthenticated = useCallback(
-    (payload: {
-      pad: PadMetadata;
-      session: AnonymousSessionInfo;
-      justCreatedSecretCode?: string;
-    }) => {
-      setEntryError(null);
-      setActivePad(payload.pad);
-      setActiveSession(payload.session);
-      setJustCreatedSecret(payload.justCreatedSecretCode || null);
-      window.history.pushState({}, '', `/p/${payload.pad.slug}`);
-      setSlugRoute(payload.pad.slug);
-    },
-    [],
-  );
-
-  const handleExitToEntry = useCallback((message?: string) => {
-    setActivePad(null);
-    setActiveSession(null);
-    setJustCreatedSecret(null);
-    setEntryError(message || null);
-    if (window.location.pathname !== '/') {
-      window.history.pushState({}, '', '/');
-    }
-    setSlugRoute(null);
+    setUrlState({ pathname: normalized, inviteToken: undefined });
   }, []);
 
-  if (bootstrapping) {
+  const parsed = parseCanonicalPath(urlState.pathname);
+
+  if (!parsed.ok) {
     return (
-      <div className="min-h-screen bg-white dark:bg-[#0B0F17] flex items-center justify-center">
-        <Loader2 className="w-5 h-5 animate-spin text-blue-600 dark:text-blue-400" />
+      <div className="min-h-screen bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 flex flex-col">
+        <header className="flex items-center justify-between px-5 py-4 border-b border-slate-200/80 dark:border-slate-800/80">
+          <button
+            type="button"
+            onClick={() => navigateTo('/')}
+            className="flex items-center gap-2 text-sm font-bold tracking-tight"
+          >
+            <Logo className="w-5 h-5" />
+            <span>OpenPad</span>
+          </button>
+          <ThemeToggle />
+        </header>
+        <main className="flex-1 flex items-center justify-center p-6">
+          <div className="max-w-sm w-full rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-7 text-center space-y-4">
+            <AlertCircle className="w-7 h-7 text-slate-400 mx-auto" />
+            <h1 className="text-base font-semibold">Invalid document path</h1>
+            <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              {parsed.error}
+            </p>
+            <button
+              type="button"
+              onClick={() => navigateTo('/')}
+              className="w-full py-2.5 text-xs font-semibold rounded-lg bg-blue-600 hover:bg-blue-700 text-white"
+            >
+              Open Root Document (/)
+            </button>
+          </div>
+        </main>
       </div>
     );
   }
 
-  if (slugRoute) {
-    return (
-      <PadWorkspace
-        key={slugRoute}
-        slug={slugRoute}
-        initialPad={activePad && activePad.slug === slugRoute ? activePad : null}
-        initialSession={activeSession}
-        initialSecretCode={justCreatedSecret}
-        onExitToEntry={handleExitToEntry}
-      />
-    );
-  }
-
-  return <EntryScreen initialError={entryError} onAuthenticated={handleAuthenticated} />;
+  return (
+    <PadWorkspace
+      key={parsed.canonicalPath}
+      canonicalPath={parsed.canonicalPath}
+      displayPath={parsed.displayPath}
+      inviteToken={urlState.inviteToken}
+      onNavigate={navigateTo}
+    />
+  );
 }

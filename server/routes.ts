@@ -1,8 +1,9 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import { rateLimit } from 'express-rate-limit';
 import * as Y from 'yjs';
 import { z } from 'zod';
-import type { AnonymousSessionInfo } from '../shared/types.ts';
+import { parseCanonicalPath } from '../shared/path.ts';
+import type { AnonymousSessionInfo, SessionRole } from '../shared/types.ts';
 import type { CollaborationManager } from './collab.ts';
 import type { AnonymousSessionRecord, OpenPadDatabase } from './db.ts';
 import {
@@ -14,25 +15,23 @@ import {
   generateAnonymousPersona,
   generateCapabilityToken,
   generateId,
-  generatePadSlug,
-  generateSecretCode,
+  generateRecoveryKey,
   hashPassword,
-  hashSecretCode,
+  hashRecoveryKey,
   hashToken,
-  isValidSlug,
-  normalizeSecretCode,
   ownerCookieName,
+  safeEqualHash,
   setSecureCapabilityCookie,
   verifyPassword,
 } from './security.ts';
 
-const createPadSchema = z.object({
-  title: z.string().trim().max(120).optional(),
-  editorMode: z.enum(['PLAIN', 'RICH']).optional(),
-});
+const OWNER_COOKIE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 180;
+const SESSION_COOKIE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 30;
+const ACCESS_COOKIE_MAX_AGE_MS = 1000 * 60 * 60 * 24 * 7;
 
-const enterCodeSchema = z.object({
-  secretCode: z.string().trim().min(6).max(64),
+const resolvePadSchema = z.object({
+  path: z.string().max(260),
+  inviteToken: z.string().trim().min(8).max(160).optional(),
 });
 
 const updatePadSchema = z.object({
@@ -53,6 +52,15 @@ const unlockPadSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
+const recoverOwnerSchema = z.object({
+  recoveryKey: z.string().trim().min(8).max(64),
+});
+
+const inviteActionSchema = z.object({
+  action: z.enum(['generate', 'revoke']),
+  permission: z.enum(['READ', 'EDIT']).optional(),
+});
+
 const createSnapshotSchema = z.object({
   summary: z.string().trim().min(1).max(120).optional(),
 });
@@ -65,36 +73,55 @@ const updatePersonaSchema = z.object({
     .optional(),
 });
 
-const collabCodeActionSchema = z.object({
-  action: z.enum(['generate', 'revoke']),
-});
-
-function toSessionInfo(s: AnonymousSessionRecord): AnonymousSessionInfo {
+function toSessionInfo(s: AnonymousSessionRecord, role: SessionRole = 'COLLABORATOR'): AnonymousSessionInfo {
   return {
     id: s.id,
-    padId: s.padId,
-    role: s.role,
-    canEdit: s.canEdit,
+    role,
     displayName: s.displayName,
     color: s.color,
     expiresAt: s.expiresAt,
   };
 }
 
+function ensureAnonymousSession(
+  req: Request,
+  res: Response,
+  db: OpenPadDatabase,
+): AnonymousSessionRecord {
+  const cookies = (req.cookies || {}) as Record<string, string>;
+  const existingToken = cookies[SESSION_COOKIE_NAME];
+  if (existingToken) {
+    const existing = db.getAnonymousSessionByTokenHash(hashToken(existingToken));
+    if (existing) return existing;
+  }
+
+  const rawToken = generateCapabilityToken();
+  const persona = generateAnonymousPersona();
+  const expiresAt = new Date(Date.now() + SESSION_COOKIE_MAX_AGE_MS).toISOString();
+  const session = db.createAnonymousSession({
+    tokenHash: hashToken(rawToken),
+    displayName: persona.displayName,
+    color: persona.color,
+    expiresAt,
+  });
+  setSecureCapabilityCookie(res, SESSION_COOKIE_NAME, rawToken, SESSION_COOKIE_MAX_AGE_MS);
+  return session;
+}
+
 export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManager): Router {
   const router = Router();
 
-  const createLimiter = rateLimit({
-    windowMs: 10 * 60 * 1000,
-    max: 60,
+  const resolveLimiter = rateLimit({
+    windowMs: 60 * 1000,
+    max: 180,
     standardHeaders: true,
     legacyHeaders: false,
-    message: { error: 'Too many pads created recently. Please wait a few minutes.' },
+    message: { error: 'Too many requests. Please wait a moment.' },
   });
 
   const authLimiter = rateLimit({
     windowMs: 5 * 60 * 1000,
-    max: 25,
+    max: 30,
     standardHeaders: true,
     legacyHeaders: false,
     message: { error: 'Too many verification attempts. Please wait before trying again.' },
@@ -114,188 +141,16 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     res.json({ status: 'ok', timestamp: new Date().toISOString() });
   });
 
-  // Check current anonymous authenticated session
+  // Get or initialize anonymous participant persona
   router.get('/session', (req, res) => {
     db.purgeExpiredPads();
-    const cookies = (req.cookies || {}) as Record<string, string>;
-    const rawSession = cookies[SESSION_COOKIE_NAME];
-    if (!rawSession) {
-      res.json({ authenticated: false });
-      return;
-    }
-
-    const session = db.getAnonymousSessionByTokenHash(hashToken(rawSession));
-    if (!session) {
-      clearSecureCapabilityCookie(res, SESSION_COOKIE_NAME);
-      res.json({ authenticated: false });
-      return;
-    }
-
-    const pad = db.getPadById(session.padId);
-    if (!pad) {
-      db.deleteAnonymousSessionByTokenHash(hashToken(rawSession));
-      clearSecureCapabilityCookie(res, SESSION_COOKIE_NAME);
-      res.json({ authenticated: false });
-      return;
-    }
-
-    // If collaborator session and collaboration was disabled, revoke access
-    if (session.role === 'COLLABORATOR' && !pad.collaborationEnabled) {
-      res.json({ authenticated: false });
-      return;
-    }
-
-    res.json({
-      authenticated: true,
-      pad: collab.toSafeMetadata(pad),
-      session: toSessionInfo(session),
-    });
-  });
-
-  // Create a new pad with a cryptographically secure random secret code
-  router.post('/auth/create-pad', createLimiter, (req, res) => {
-    const parsed = createPadSchema.safeParse(req.body || {});
-    if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid pad parameters.' });
-      return;
-    }
-
-    let slug = generatePadSlug();
-    for (let i = 0; i < 5; i++) {
-      if (!db.getPadBySlug(slug)) break;
-      slug = generatePadSlug();
-    }
-
-    const secretCode = generateSecretCode('OP');
-    const ownerCodeHash = hashSecretCode(secretCode);
-
-    const initialDoc = new Y.Doc();
-    const initialYjsState = Y.encodeStateAsUpdate(initialDoc);
-    initialDoc.destroy();
-
-    const cleanTitle = parsed.data.title && parsed.data.title.length > 0 ? parsed.data.title : 'Untitled Pad';
-    const editorMode = parsed.data.editorMode ?? 'PLAIN';
-
-    const pad = db.createPad({
-      id: generateId(),
-      slug,
-      title: cleanTitle,
-      editorMode,
-      visibility: 'PRIVATE',
-      ownerCodeHash,
-      collaborationEnabled: true,
-      linkAccessEnabled: false,
-      allowEditing: true,
-      autoSaveEnabled: true,
-      expiresAt: null,
-      initialYjsState,
-    });
-
-    const sessionToken = generateCapabilityToken();
-    const persona = generateAnonymousPersona();
-    const sessionExpiry = new Date(Date.now() + 1000 * 60 * 60 * 24 * 30).toISOString();
-    const session = db.createAnonymousSession({
-      padId: pad.id,
-      sessionTokenHash: hashToken(sessionToken),
-      role: 'OWNER',
-      canEdit: true,
-      displayName: persona.displayName,
-      color: persona.color,
-      expiresAt: sessionExpiry,
-    });
-
-    setSecureCapabilityCookie(res, SESSION_COOKIE_NAME, sessionToken);
-
-    res.status(201).json({
-      pad: collab.toSafeMetadata(pad),
-      secretCode,
-      session: toSessionInfo(session),
-    });
-  });
-
-  // Authenticate via Owner or Collaborator secret code
-  router.post('/auth/enter-code', authLimiter, (req, res) => {
-    const parsed = enterCodeSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: 'Please enter a valid secret code.' });
-      return;
-    }
-
-    const normalized = normalizeSecretCode(parsed.data.secretCode);
-    if (normalized.length < 8) {
-      res.status(400).json({ error: 'Secret code is too short.' });
-      return;
-    }
-
-    const codeHash = hashSecretCode(parsed.data.secretCode);
-    const match = db.findPadBySecretCodeHash(codeHash);
-    if (!match) {
-      res.status(401).json({ error: 'Invalid or expired secret code.' });
-      return;
-    }
-
-    const { pad, role } = match;
-    if (role === 'COLLABORATOR' && !pad.collaborationEnabled) {
-      res.status(403).json({ error: 'Collaboration is currently disabled for this pad.' });
-      return;
-    }
-
-    const sessionToken = generateCapabilityToken();
-    const persona = generateAnonymousPersona();
-    const sessionExpiry = new Date(Date.now() + 1000 * 60 * 60 * 24 * 30).toISOString();
-    const canEdit = role === 'OWNER' ? true : pad.allowEditing;
-
-    const session = db.createAnonymousSession({
-      padId: pad.id,
-      sessionTokenHash: hashToken(sessionToken),
-      role,
-      canEdit,
-      displayName: persona.displayName,
-      color: persona.color,
-      expiresAt: sessionExpiry,
-    });
-
-    db.logActivity(pad.id, 'SESSION_AUTHENTICATED', role.toLowerCase(), {});
-    setSecureCapabilityCookie(res, SESSION_COOKIE_NAME, sessionToken);
-
-    res.json({
-      pad: collab.toSafeMetadata(pad),
-      session: toSessionInfo(session),
-    });
-  });
-
-  router.post('/auth/logout', (req, res) => {
-    const cookies = (req.cookies || {}) as Record<string, string>;
-    const rawSession = cookies[SESSION_COOKIE_NAME];
-    if (rawSession) {
-      const session = db.getAnonymousSessionByTokenHash(hashToken(rawSession));
-      if (session) {
-        const pad = db.getPadById(session.padId);
-        if (pad) {
-          clearSecureCapabilityCookie(res, ownerCookieName(pad.slug));
-          clearSecureCapabilityCookie(res, accessCookieName(pad.slug));
-        }
-      }
-      db.deleteAnonymousSessionByTokenHash(hashToken(rawSession));
-    }
-    clearSecureCapabilityCookie(res, SESSION_COOKIE_NAME);
-    res.json({ loggedOut: true });
+    const session = ensureAnonymousSession(req, res, db);
+    res.json({ session: toSessionInfo(session) });
   });
 
   // Update active session persona (name/color)
   router.patch('/session/persona', mutationLimiter, (req, res) => {
-    const cookies = (req.cookies || {}) as Record<string, string>;
-    const rawSession = cookies[SESSION_COOKIE_NAME];
-    if (!rawSession) {
-      res.status(401).json({ error: 'No active session.' });
-      return;
-    }
-    const session = db.getAnonymousSessionByTokenHash(hashToken(rawSession));
-    if (!session) {
-      res.status(401).json({ error: 'Session expired.' });
-      return;
-    }
-
+    const session = ensureAnonymousSession(req, res, db);
     const parsed = updatePersonaSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: 'Invalid participant profile settings.' });
@@ -303,80 +158,130 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     }
 
     db.updateAnonymousSessionPersona(session.id, parsed.data);
-    const updated = db.getAnonymousSessionByTokenHash(hashToken(rawSession))!;
-    res.json({ session: toSessionInfo(updated) });
+    const rawToken = ((req.cookies || {}) as Record<string, string>)[SESSION_COOKIE_NAME];
+    const refreshed = rawToken ? db.getAnonymousSessionByTokenHash(hashToken(rawToken)) : null;
+    res.json({ session: toSessionInfo(refreshed || session) });
   });
 
-  // Retrieve pad access & metadata via slug (sharing URL or active session)
-  router.get('/pads/:slug', (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
-    if (!pad) {
-      res.status(404).json({ error: 'This pad does not exist or has expired.' });
-      return;
-    }
-
+  // Reset anonymous participant identity
+  router.post('/session/reset', mutationLimiter, (req, res) => {
     const cookies = (req.cookies || {}) as Record<string, string>;
-    const access = collab.resolveAccess(pad, cookies);
+    const existingToken = cookies[SESSION_COOKIE_NAME];
+    if (existingToken) {
+      db.deleteAnonymousSessionByTokenHash(hashToken(existingToken));
+    }
 
-    let sessionInfo: AnonymousSessionInfo | undefined;
-    const rawSession = cookies[SESSION_COOKIE_NAME];
-    if (rawSession) {
-      const s = db.getAnonymousSessionByTokenHash(hashToken(rawSession));
-      if (s && s.padId === pad.id) {
-        sessionInfo = toSessionInfo(s);
+    const rawToken = generateCapabilityToken();
+    const persona = generateAnonymousPersona();
+    const expiresAt = new Date(Date.now() + SESSION_COOKIE_MAX_AGE_MS).toISOString();
+    const session = db.createAnonymousSession({
+      tokenHash: hashToken(rawToken),
+      displayName: persona.displayName,
+      color: persona.color,
+      expiresAt,
+    });
+    setSecureCapabilityCookie(res, SESSION_COOKIE_NAME, rawToken, SESSION_COOKIE_MAX_AGE_MS);
+    res.json({ session: toSessionInfo(session) });
+  });
+
+  // Resolve any valid URL path -> retrieve existing document or atomically create a new one
+  router.post('/pads/resolve', resolveLimiter, (req, res) => {
+    db.purgeExpiredPads();
+
+    const parsedBody = resolvePadSchema.safeParse(req.body || {});
+    if (!parsedBody.success) {
+      res.status(400).json({ error: 'Invalid document path request.' });
+      return;
+    }
+
+    const parsedPath = parseCanonicalPath(parsedBody.data.path);
+    if (!parsedPath.ok) {
+      res.status(400).json({ error: parsedPath.error });
+      return;
+    }
+
+    const session = ensureAnonymousSession(req, res, db);
+
+    const initialDoc = new Y.Doc();
+    const initialYjsState = Y.encodeStateAsUpdate(initialDoc);
+    initialDoc.destroy();
+
+    const ownerToken = generateCapabilityToken();
+    const ownerTokenHash = hashToken(ownerToken);
+    const defaultTitle =
+      parsedPath.canonicalPath === 'root' ? 'OpenPad' : parsedPath.displayPath;
+
+    const { pad, created } = db.resolveOrCreatePad({
+      id: generateId(),
+      canonicalPath: parsedPath.canonicalPath,
+      title: defaultTitle,
+      editorMode: 'PLAIN',
+      ownerTokenHash,
+      initialYjsState,
+    });
+
+    const effectiveCookies: Record<string, string> = {
+      ...((req.cookies || {}) as Record<string, string>),
+    };
+
+    if (created) {
+      setSecureCapabilityCookie(res, ownerCookieName(pad.id), ownerToken, OWNER_COOKIE_MAX_AGE_MS);
+      effectiveCookies[ownerCookieName(pad.id)] = ownerToken;
+    }
+
+    // Redeem invite token if supplied in URL query (?invite=...)
+    if (parsedBody.data.inviteToken) {
+      const inviteHash = hashToken(parsedBody.data.inviteToken);
+      const grant = db.getAccessGrant(pad.id, inviteHash);
+      if (grant && grant.accessType === 'INVITE_SESSION') {
+        setSecureCapabilityCookie(
+          res,
+          accessCookieName(pad.id),
+          parsedBody.data.inviteToken,
+          ACCESS_COOKIE_MAX_AGE_MS,
+        );
+        effectiveCookies[accessCookieName(pad.id)] = parsedBody.data.inviteToken;
       }
     }
 
-    if (!access.hasAccess) {
-      res.json({
-        pad: collab.toSafeMetadata(pad),
-        locked: access.locked,
-        requiresSecretCode: access.requiresSecretCode,
-        isOwner: false,
-        canEdit: false,
-        hasAccess: false,
-      });
-      return;
-    }
+    const access = collab.resolveAccess(pad, effectiveCookies);
 
-    res.json({
+    res.status(created ? 201 : 200).json({
       pad: collab.toSafeMetadata(pad),
-      locked: false,
-      requiresSecretCode: false,
+      created,
+      locked: access.locked,
+      requiresOwnerAuth: access.requiresOwnerAuth,
       isOwner: access.isOwner,
       canEdit: access.canEdit,
-      hasAccess: true,
-      session: sessionInfo,
+      hasAccess: access.hasAccess,
+      session: toSessionInfo(session, access.role),
     });
   });
 
   // Verify Argon2id password for Password Protected pads
-  router.post('/pads/:slug/unlock', authLimiter, async (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
+  router.post('/pads/:id/unlock', authLimiter, async (req, res) => {
+    const pad = db.getPadById(req.params.id);
+    if (!pad) {
+      res.status(404).json({ error: 'This document does not exist or has expired.' });
       return;
     }
 
-    const pad = db.getPadBySlug(slug);
-    if (!pad) {
-      res.status(404).json({ error: 'This pad does not exist or has expired.' });
-      return;
-    }
+    const session = ensureAnonymousSession(req, res, db);
 
     if (pad.visibility !== 'PASSWORD_PROTECTED') {
-      res.json({ unlocked: true, pad: collab.toSafeMetadata(pad) });
+      const access = collab.resolveAccess(pad, (req.cookies || {}) as Record<string, string>);
+      res.json({
+        unlocked: access.hasAccess,
+        pad: collab.toSafeMetadata(pad),
+        isOwner: access.isOwner,
+        canEdit: access.canEdit,
+        session: toSessionInfo(session, access.role),
+      });
       return;
     }
 
     if (!pad.linkAccessEnabled || !pad.collaborationEnabled) {
-      res.status(403).json({ error: 'Link access is currently disabled for this pad.' });
+      res.status(403).json({ error: 'Link access is currently disabled for this document.' });
       return;
     }
 
@@ -393,53 +298,39 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     }
 
     const accessToken = generateCapabilityToken();
-    const grantExpiry = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7).toISOString();
-    db.createAccessGrant(pad.id, hashToken(accessToken), 'PASSWORD_GRANT', pad.allowEditing, grantExpiry);
-
-    // Also create a collaborator anonymous session so refreshes stay seamless
-    const sessionToken = generateCapabilityToken();
-    const persona = generateAnonymousPersona();
-    const session = db.createAnonymousSession({
-      padId: pad.id,
-      sessionTokenHash: hashToken(sessionToken),
-      role: 'COLLABORATOR',
-      canEdit: pad.allowEditing,
-      displayName: persona.displayName,
-      color: persona.color,
-      expiresAt: grantExpiry,
-    });
+    const grantExpiry = new Date(Date.now() + ACCESS_COOKIE_MAX_AGE_MS).toISOString();
+    db.createAccessGrant(
+      pad.id,
+      hashToken(accessToken),
+      'PASSWORD_GRANT',
+      pad.allowEditing ? 'EDIT' : 'READ',
+      grantExpiry,
+    );
 
     db.logActivity(pad.id, 'PAD_UNLOCKED', 'visitor', {});
-    setSecureCapabilityCookie(res, accessCookieName(pad.slug), accessToken, 1000 * 60 * 60 * 24 * 7);
-    setSecureCapabilityCookie(res, SESSION_COOKIE_NAME, sessionToken, 1000 * 60 * 60 * 24 * 7);
+    setSecureCapabilityCookie(res, accessCookieName(pad.id), accessToken, ACCESS_COOKIE_MAX_AGE_MS);
 
     res.json({
       unlocked: true,
       pad: collab.toSafeMetadata(pad),
       isOwner: false,
       canEdit: pad.allowEditing,
-      session: toSessionInfo(session),
+      session: toSessionInfo(session, 'COLLABORATOR'),
     });
   });
 
   // Update pad settings (Owner only)
-  router.patch('/pads/:slug', mutationLimiter, async (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.patch('/pads/:id', mutationLimiter, async (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
     const cookies = (req.cookies || {}) as Record<string, string>;
     const access = collab.resolveAccess(pad, cookies);
     if (!access.isOwner) {
-      res.status(403).json({ error: 'Only the pad owner can modify pad settings.' });
+      res.status(403).json({ error: 'Only the document owner can modify these settings.' });
       return;
     }
 
@@ -489,7 +380,6 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
       }
     }
 
-    // Automatically enable link access when switching to UNLISTED/PUBLIC/PASSWORD_PROTECTED unless explicitly set
     let resolvedLinkAccess = linkAccessEnabled;
     if (resolvedLinkAccess === undefined && visibility && visibility !== pad.visibility) {
       resolvedLinkAccess = visibility !== 'PRIVATE';
@@ -514,7 +404,7 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     });
 
     if (!updated) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
@@ -531,107 +421,128 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     res.json({ pad: collab.toSafeMetadata(updated) });
   });
 
-  // Regenerate Owner Secret Code (Owner only, invalidates old code)
-  router.post('/pads/:slug/regenerate-code', mutationLimiter, (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  // Generate or rotate Owner Recovery Key (Owner only)
+  router.post('/pads/:id/recovery-key', mutationLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
     const cookies = (req.cookies || {}) as Record<string, string>;
     const access = collab.resolveAccess(pad, cookies);
     if (!access.isOwner) {
-      res.status(403).json({ error: 'Only the pad owner can regenerate the secret code.' });
+      res.status(403).json({ error: 'Only the document owner can generate a recovery key.' });
       return;
     }
 
-    const newSecretCode = generateSecretCode('OP');
-    const newHash = hashSecretCode(newSecretCode);
-    const updated = db.updatePadSettings(pad.id, { ownerCodeHash: newHash });
+    const recoveryKey = generateRecoveryKey();
+    const updated = db.updatePadSettings(pad.id, {
+      recoveryKeyHash: hashRecoveryKey(recoveryKey),
+      hasRecoveryKeyUpdate: true,
+    });
     if (!updated) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
-    const currentSessionHash = cookies[SESSION_COOKIE_NAME]
-      ? hashToken(cookies[SESSION_COOKIE_NAME])
-      : undefined;
-    db.revokeAllOtherSessions(pad.id, currentSessionHash);
-    db.logActivity(pad.id, 'SECRET_CODE_REGENERATED', 'owner', {});
-    collab.enforcePolicyUpdate(updated);
-
+    db.logActivity(pad.id, 'RECOVERY_KEY_GENERATED', 'owner', {});
     res.json({
-      secretCode: newSecretCode,
+      recoveryKey,
       pad: collab.toSafeMetadata(updated),
     });
   });
 
-  // Generate or revoke separate Collaborator Secret Code (Owner only)
-  router.post('/pads/:slug/collaborator-code', mutationLimiter, (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
+  // Recover ownership if owner lost cookies using the Owner Recovery Key
+  router.post('/pads/:id/recover', authLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
+    if (!pad) {
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
-    const pad = db.getPadBySlug(slug);
+    if (!pad.recoveryKeyHash) {
+      res.status(403).json({ error: 'No recovery key has been configured for this document.' });
+      return;
+    }
+
+    const parsed = recoverOwnerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Please enter a valid recovery key.' });
+      return;
+    }
+
+    const submittedHash = hashRecoveryKey(parsed.data.recoveryKey);
+    if (!safeEqualHash(submittedHash, pad.recoveryKeyHash)) {
+      res.status(401).json({ error: 'Invalid recovery key.' });
+      return;
+    }
+
+    const session = ensureAnonymousSession(req, res, db);
+    const newOwnerToken = generateCapabilityToken();
+    const updated = db.updatePadSettings(pad.id, {
+      ownerTokenHash: hashToken(newOwnerToken),
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Document not found.' });
+      return;
+    }
+
+    setSecureCapabilityCookie(res, ownerCookieName(pad.id), newOwnerToken, OWNER_COOKIE_MAX_AGE_MS);
+    db.logActivity(pad.id, 'OWNER_RECOVERED', 'owner', {});
+    collab.enforcePolicyUpdate(updated);
+
+    res.json({
+      recovered: true,
+      pad: collab.toSafeMetadata(updated),
+      isOwner: true,
+      canEdit: true,
+      session: toSessionInfo(session, 'OWNER'),
+    });
+  });
+
+  // Generate or revoke explicit invite links (for Private / controlled sharing)
+  router.post('/pads/:id/invite', mutationLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
     const cookies = (req.cookies || {}) as Record<string, string>;
     const access = collab.resolveAccess(pad, cookies);
     if (!access.isOwner) {
-      res.status(403).json({ error: 'Only the pad owner can manage collaborator codes.' });
+      res.status(403).json({ error: 'Only the document owner can manage invite links.' });
       return;
     }
 
-    const parsed = collabCodeActionSchema.safeParse(req.body);
+    const parsed = inviteActionSchema.safeParse(req.body || {});
     if (!parsed.success) {
-      res.status(400).json({ error: 'Invalid action.' });
+      res.status(400).json({ error: 'Invalid invite action.' });
       return;
     }
 
     if (parsed.data.action === 'revoke') {
-      const updated = db.updatePadSettings(pad.id, {
-        collaboratorCodeHash: null,
-        hasCollaboratorCodeUpdate: true,
-      })!;
-      db.revokeCollaboratorSessions(pad.id);
-      db.logActivity(pad.id, 'COLLABORATOR_CODE_REVOKED', 'owner', {});
-      collab.enforcePolicyUpdate(updated);
-      res.json({ collaboratorCode: null, pad: collab.toSafeMetadata(updated) });
+      db.revokeInviteAccessGrants(pad.id);
+      db.logActivity(pad.id, 'INVITE_LINKS_REVOKED', 'owner', {});
+      collab.enforcePolicyUpdate(pad);
+      res.json({ revoked: true, inviteToken: null });
       return;
     }
 
-    const collaboratorCode = generateSecretCode('CO');
-    const updated = db.updatePadSettings(pad.id, {
-      collaboratorCodeHash: hashSecretCode(collaboratorCode),
-      hasCollaboratorCodeUpdate: true,
-    })!;
-    db.logActivity(pad.id, 'COLLABORATOR_CODE_GENERATED', 'owner', {});
-    res.json({ collaboratorCode, pad: collab.toSafeMetadata(updated) });
+    const inviteToken = generateCapabilityToken();
+    const expiresAt = new Date(Date.now() + ACCESS_COOKIE_MAX_AGE_MS).toISOString();
+    const permission = parsed.data.permission || 'EDIT';
+    db.createAccessGrant(pad.id, hashToken(inviteToken), 'INVITE_SESSION', permission, expiresAt);
+    db.logActivity(pad.id, 'INVITE_LINK_GENERATED', 'owner', { permission });
+    res.json({ inviteToken, permission, expiresAt });
   });
 
   // Force save live document updates to DB
-  router.post('/pads/:slug/save', mutationLimiter, (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.post('/pads/:id/save', mutationLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
@@ -647,45 +558,32 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
   });
 
   // Delete pad permanently (Owner only)
-  router.delete('/pads/:slug', mutationLimiter, (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.delete('/pads/:id', mutationLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
     const cookies = (req.cookies || {}) as Record<string, string>;
     const access = collab.resolveAccess(pad, cookies);
     if (!access.isOwner) {
-      res.status(403).json({ error: 'Only the pad owner can delete this pad.' });
+      res.status(403).json({ error: 'Only the document owner can delete this pad.' });
       return;
     }
 
     collab.notifyPadDeleted(pad.id);
     db.deletePadById(pad.id);
-    clearSecureCapabilityCookie(res, SESSION_COOKIE_NAME);
-    clearSecureCapabilityCookie(res, ownerCookieName(pad.slug));
-    clearSecureCapabilityCookie(res, accessCookieName(pad.slug));
+    clearSecureCapabilityCookie(res, ownerCookieName(pad.id));
+    clearSecureCapabilityCookie(res, accessCookieName(pad.id));
 
     res.json({ deleted: true });
   });
 
-  router.get('/pads/:slug/snapshots', (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.get('/pads/:id/snapshots', (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
@@ -700,16 +598,10 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     res.json({ snapshots });
   });
 
-  router.post('/pads/:slug/snapshots', mutationLimiter, (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.post('/pads/:id/snapshots', mutationLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
@@ -740,27 +632,21 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     });
   });
 
-  router.post('/pads/:slug/snapshots/:snapshotId/restore', mutationLimiter, (req, res) => {
-    const { slug, snapshotId } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.post('/pads/:id/snapshots/:snapshotId/restore', mutationLimiter, (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
     const cookies = (req.cookies || {}) as Record<string, string>;
     const access = collab.resolveAccess(pad, cookies);
     if (!access.isOwner) {
-      res.status(403).json({ error: 'Only the pad owner can restore previous versions.' });
+      res.status(403).json({ error: 'Only the document owner can restore previous versions.' });
       return;
     }
 
-    const target = db.getSnapshotById(pad.id, snapshotId);
+    const target = db.getSnapshotById(pad.id, req.params.snapshotId);
     if (!target) {
       res.status(404).json({ error: 'Snapshot not found.' });
       return;
@@ -780,23 +666,17 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     });
   });
 
-  router.get('/pads/:slug/activity', (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.get('/pads/:id/activity', (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 
     const cookies = (req.cookies || {}) as Record<string, string>;
     const access = collab.resolveAccess(pad, cookies);
     if (!access.isOwner) {
-      res.status(403).json({ error: 'Only the pad owner can inspect pad activity.' });
+      res.status(403).json({ error: 'Only the document owner can inspect document activity.' });
       return;
     }
 
@@ -804,16 +684,10 @@ export function createApiRouter(db: OpenPadDatabase, collab: CollaborationManage
     res.json({ activities });
   });
 
-  router.get('/pads/:slug/content', (req, res) => {
-    const { slug } = req.params;
-    if (!isValidSlug(slug)) {
-      res.status(400).json({ error: 'Invalid pad link format.' });
-      return;
-    }
-
-    const pad = db.getPadBySlug(slug);
+  router.get('/pads/:id/content', (req, res) => {
+    const pad = db.getPadById(req.params.id);
     if (!pad) {
-      res.status(404).json({ error: 'Pad not found.' });
+      res.status(404).json({ error: 'Document not found.' });
       return;
     }
 

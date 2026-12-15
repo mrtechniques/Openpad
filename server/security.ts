@@ -4,34 +4,24 @@ import { argon2Verify, argon2id } from 'hash-wasm';
 import sanitizeHtml from 'sanitize-html';
 import type { PadExpirationOption } from '../shared/types.ts';
 
-const SLUG_REGEX = /^[A-Za-z0-9_-]{6,32}$/;
-// Unambiguous Crockford-inspired uppercase alphabet (excludes 0/O, 1/I/L)
 const SECRET_CODE_ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
 
-export function isValidSlug(slug: string): boolean {
-  return SLUG_REGEX.test(slug);
-}
-
-export function generatePadSlug(): string {
-  return crypto.randomBytes(9).toString('base64url');
-}
-
-export function generateSecretCode(prefix: 'OP' | 'CO' = 'OP'): string {
+export function generateRecoveryKey(): string {
   const bytes = crypto.randomBytes(15);
   let chars = '';
   for (let i = 0; i < 15; i++) {
     chars += SECRET_CODE_ALPHABET[bytes[i] % SECRET_CODE_ALPHABET.length];
   }
-  return `${prefix}-${chars.slice(0, 5)}-${chars.slice(5, 10)}-${chars.slice(10, 15)}`;
+  return `OPR-${chars.slice(0, 5)}-${chars.slice(5, 10)}-${chars.slice(10, 15)}`;
 }
 
-export function normalizeSecretCode(raw: string): string {
+export function normalizeTokenInput(raw: string): string {
   return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
 
-export function hashSecretCode(rawCode: string): string {
-  const normalized = normalizeSecretCode(rawCode);
-  return crypto.createHash('sha256').update(`openpad:secret:${normalized}`, 'utf8').digest('hex');
+export function hashRecoveryKey(rawKey: string): string {
+  const normalized = normalizeTokenInput(rawKey);
+  return crypto.createHash('sha256').update(`openpad:recovery:${normalized}`, 'utf8').digest('hex');
 }
 
 export function generateCapabilityToken(): string {
@@ -77,14 +67,14 @@ export async function verifyPassword(password: string, encodedHash: string): Pro
   }
 }
 
-export const SESSION_COOKIE_NAME = 'op_sess';
+export const SESSION_COOKIE_NAME = 'op_session';
 
-export function ownerCookieName(slug: string): string {
-  return `op_own_${slug}`;
+export function ownerCookieName(padId: string): string {
+  return `op_own_${padId.replace(/-/g, '').slice(0, 16)}`;
 }
 
-export function accessCookieName(slug: string): string {
-  return `op_acc_${slug}`;
+export function accessCookieName(padId: string): string {
+  return `op_acc_${padId.replace(/-/g, '').slice(0, 16)}`;
 }
 
 export function buildCookieOptions(maxAgeMs: number): CookieOptions {

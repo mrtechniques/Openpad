@@ -1,14 +1,10 @@
 import type {
   AnonymousSessionInfo,
-  CreatePadPayload,
-  CreatePadResponse,
   EditorMode,
-  EnterSecretCodeResponse,
   PadActivityItem,
-  PadGetResponse,
   PadMetadata,
   PadSnapshotItem,
-  SessionBootstrapResponse,
+  ResolvePadResponse,
   UpdatePadPayload,
 } from '../../shared/types.ts';
 
@@ -32,28 +28,15 @@ async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
   return data;
 }
 
-export function fetchCurrentSession(): Promise<SessionBootstrapResponse> {
-  return apiRequest<SessionBootstrapResponse>('/api/session');
-}
-
-export function createNewPad(payload?: CreatePadPayload): Promise<CreatePadResponse> {
-  return apiRequest<CreatePadResponse>('/api/auth/create-pad', {
+export function resolvePadByPath(path: string, inviteToken?: string): Promise<ResolvePadResponse> {
+  return apiRequest<ResolvePadResponse>('/api/pads/resolve', {
     method: 'POST',
-    body: JSON.stringify(payload || {}),
+    body: JSON.stringify({ path, inviteToken: inviteToken || undefined }),
   });
 }
 
-export function enterSecretCode(secretCode: string): Promise<EnterSecretCodeResponse> {
-  return apiRequest<EnterSecretCodeResponse>('/api/auth/enter-code', {
-    method: 'POST',
-    body: JSON.stringify({ secretCode }),
-  });
-}
-
-export function logoutSession(): Promise<{ loggedOut: boolean }> {
-  return apiRequest<{ loggedOut: boolean }>('/api/auth/logout', {
-    method: 'POST',
-  });
+export function fetchCurrentSession(): Promise<{ session: AnonymousSessionInfo }> {
+  return apiRequest<{ session: AnonymousSessionInfo }>('/api/session');
 }
 
 export function updateSessionPersona(payload: {
@@ -66,73 +49,95 @@ export function updateSessionPersona(payload: {
   });
 }
 
-export function fetchPad(slug: string): Promise<PadGetResponse> {
-  return apiRequest<PadGetResponse>(`/api/pads/${encodeURIComponent(slug)}`);
+export function resetAnonymousSession(): Promise<{ session: AnonymousSessionInfo }> {
+  return apiRequest<{ session: AnonymousSessionInfo }>('/api/session/reset', {
+    method: 'POST',
+  });
 }
 
-export function unlockPad(slug: string, password: string): Promise<{
+export function unlockPad(
+  padId: string,
+  password: string,
+): Promise<{
   unlocked: boolean;
   pad: PadMetadata;
   isOwner: boolean;
   canEdit: boolean;
   session?: AnonymousSessionInfo;
 }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}/unlock`, {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}/unlock`, {
     method: 'POST',
     body: JSON.stringify({ password }),
   });
 }
 
-export function updatePad(slug: string, payload: UpdatePadPayload): Promise<{ pad: PadMetadata }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}`, {
+export function updatePad(padId: string, payload: UpdatePadPayload): Promise<{ pad: PadMetadata }> {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}`, {
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
 }
 
-export function regenerateSecretCode(slug: string): Promise<{
-  secretCode: string;
+export function generateOwnerRecoveryKey(padId: string): Promise<{
+  recoveryKey: string;
   pad: PadMetadata;
 }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}/regenerate-code`, {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}/recovery-key`, {
     method: 'POST',
   });
 }
 
-export function manageCollaboratorCode(
-  slug: string,
+export function recoverPadOwnership(
+  padId: string,
+  recoveryKey: string,
+): Promise<{
+  recovered: boolean;
+  pad: PadMetadata;
+  isOwner: boolean;
+  canEdit: boolean;
+  session: AnonymousSessionInfo;
+}> {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}/recover`, {
+    method: 'POST',
+    body: JSON.stringify({ recoveryKey }),
+  });
+}
+
+export function manageInviteLink(
+  padId: string,
   action: 'generate' | 'revoke',
-): Promise<{ collaboratorCode: string | null; pad: PadMetadata }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}/collaborator-code`, {
+  permission: 'READ' | 'EDIT' = 'EDIT',
+): Promise<{ inviteToken: string | null; permission?: 'READ' | 'EDIT'; expiresAt?: string; revoked?: boolean }> {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}/invite`, {
     method: 'POST',
-    body: JSON.stringify({ action }),
+    body: JSON.stringify({ action, permission }),
   });
 }
 
-export function forceSavePad(slug: string): Promise<{ saved: boolean; savedAt: string }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}/save`, {
+export function forceSavePad(padId: string): Promise<{ saved: boolean; savedAt: string }> {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}/save`, {
     method: 'POST',
   });
 }
 
-export function deletePad(slug: string): Promise<{ deleted: boolean }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}`, {
+export function deletePad(padId: string): Promise<{ deleted: boolean }> {
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}`, {
     method: 'DELETE',
   });
 }
 
-export function fetchSnapshots(slug: string): Promise<{ snapshots: PadSnapshotItem[] }> {
+export function fetchSnapshots(padId: string): Promise<{ snapshots: PadSnapshotItem[] }> {
   return apiRequest<{ snapshots: PadSnapshotItem[] }>(
-    `/api/pads/${encodeURIComponent(slug)}/snapshots`,
+    `/api/pads/${encodeURIComponent(padId)}/snapshots`,
   );
 }
 
 export function createManualSnapshot(
-  slug: string,
+  padId: string,
   summary?: string,
 ): Promise<{ snapshot: PadSnapshotItem }> {
   return apiRequest<{ snapshot: PadSnapshotItem }>(
-    `/api/pads/${encodeURIComponent(slug)}/snapshots`,
+    `/api/pads/${encodeURIComponent(padId)}/snapshots`,
     {
       method: 'POST',
       body: JSON.stringify({ summary }),
@@ -141,28 +146,28 @@ export function createManualSnapshot(
 }
 
 export function restoreSnapshot(
-  slug: string,
+  padId: string,
   snapshotId: string,
 ): Promise<{ snapshot: PadSnapshotItem }> {
   return apiRequest<{ snapshot: PadSnapshotItem }>(
-    `/api/pads/${encodeURIComponent(slug)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
+    `/api/pads/${encodeURIComponent(padId)}/snapshots/${encodeURIComponent(snapshotId)}/restore`,
     {
       method: 'POST',
     },
   );
 }
 
-export function fetchPadActivity(slug: string): Promise<{ activities: PadActivityItem[] }> {
+export function fetchPadActivity(padId: string): Promise<{ activities: PadActivityItem[] }> {
   return apiRequest<{ activities: PadActivityItem[] }>(
-    `/api/pads/${encodeURIComponent(slug)}/activity`,
+    `/api/pads/${encodeURIComponent(padId)}/activity`,
   );
 }
 
-export function fetchPadContent(slug: string): Promise<{
+export function fetchPadContent(padId: string): Promise<{
   title: string;
   editorMode: EditorMode;
   text: string;
   html: string;
 }> {
-  return apiRequest(`/api/pads/${encodeURIComponent(slug)}/content`);
+  return apiRequest(`/api/pads/${encodeURIComponent(padId)}/content`);
 }

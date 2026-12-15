@@ -6,6 +6,7 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createOpenPadServer } from '../server.ts';
+import { parseCanonicalPath } from '../shared/path.ts';
 import { convertToMarkdown } from '../src/lib/export.ts';
 
 function extractCookieMap(setCookieHeaders: string[]): Record<string, string> {
@@ -26,15 +27,55 @@ function formatCookieHeader(cookies: Record<string, string>): string {
     .join('; ');
 }
 
+async function resolvePad(
+  baseUrl: string,
+  path: string,
+  cookies: Record<string, string> = {},
+  inviteToken?: string,
+) {
+  const res = await fetch(`${baseUrl}/api/pads/resolve`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Requested-With': 'OpenPad',
+      ...(Object.keys(cookies).length > 0 ? { Cookie: formatCookieHeader(cookies) } : {}),
+    },
+    body: JSON.stringify({ path, inviteToken }),
+  });
+  const setCookies = extractCookieMap(res.headers.getSetCookie());
+  const mergedCookies = { ...cookies, ...setCookies };
+  const data = (await res.json()) as {
+    pad: {
+      id: string;
+      canonicalPath: string;
+      displayPath: string;
+      title: string;
+      editorMode: 'PLAIN' | 'RICH';
+      visibility: string;
+      hasPassword: boolean;
+      hasOwnerRecoveryKey: boolean;
+    };
+    created: boolean;
+    locked: boolean;
+    requiresOwnerAuth: boolean;
+    isOwner: boolean;
+    canEdit: boolean;
+    hasAccess: boolean;
+    error?: string;
+  };
+  return { status: res.status, data, cookies: mergedCookies };
+}
+
 function connectYjsPeer(
   baseUrl: string,
-  slug: string,
-  cookieHeader?: string,
+  path: string,
+  cookies: Record<string, string> = {},
 ): Promise<{
   socket: Socket;
   doc: Y.Doc;
   disconnect: () => void;
 }> {
+  const cookieHeader = formatCookieHeader(cookies);
   return new Promise((resolve, reject) => {
     const doc = new Y.Doc();
     const socket = ioClient(baseUrl, {
@@ -61,7 +102,7 @@ function connectYjsPeer(
     });
 
     socket.on('connect', () => {
-      socket.emit('pad:join', { slug }, (resp: { ok: boolean; error?: string }) => {
+      socket.emit('pad:join', { path }, (resp: { ok: boolean; error?: string }) => {
         if (!resp?.ok) {
           socket.disconnect();
           reject(new Error(resp?.error || 'Failed to join'));
@@ -85,7 +126,7 @@ function connectYjsPeer(
   });
 }
 
-describe('OpenPad Secret-Code Auth, Permissions, Yjs Collaboration & Settings', () => {
+describe('OpenPad URL-Based Routing, Canonical Paths, Yjs Sync, Privacy & Recovery', () => {
   let baseUrl = '';
   let closeServer: () => Promise<void>;
 
@@ -109,304 +150,295 @@ describe('OpenPad Secret-Code Auth, Permissions, Yjs Collaboration & Settings', 
     await closeServer();
   });
 
-  it('creates pad with random secret code, authenticates via enter-code, regenerates code, and separates owner vs collaborator roles', async () => {
-    const createRes = await fetch(`${baseUrl}/api/auth/create-pad`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ title: 'Private Journal', editorMode: 'PLAIN' }),
+  it('validates and normalizes canonical URL paths while rejecting traversal and reserved routes', () => {
+    expect(parseCanonicalPath('/')).toEqual({
+      ok: true,
+      canonicalPath: 'root',
+      displayPath: '/',
+      segments: [],
     });
-    expect(createRes.status).toBe(201);
-    const created = (await createRes.json()) as {
-      pad: { slug: string; visibility: string };
-      secretCode: string;
-      session: { role: string };
-    };
-    expect(created.secretCode).toMatch(/^OP-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}$/);
-    expect(created.pad.visibility).toBe('PRIVATE');
-    expect(created.session.role).toBe('OWNER');
-
-    const ownerCookies = extractCookieMap(createRes.headers.getSetCookie());
-    expect(ownerCookies.op_sess).toBeTruthy();
-
-    // Direct URL access without session is blocked for PRIVATE pads
-    const unauthGet = await fetch(`${baseUrl}/api/pads/${created.pad.slug}`);
-    const unauthJson = (await unauthGet.json()) as { hasAccess: boolean; requiresSecretCode: boolean };
-    expect(unauthJson.hasAccess).toBe(false);
-    expect(unauthJson.requiresSecretCode).toBe(true);
-
-    // Invalid secret code rejected
-    const badCodeRes = await fetch(`${baseUrl}/api/auth/enter-code`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ secretCode: 'OP-WRONG-CODE1-TEST2' }),
+    expect(parseCanonicalPath('/123/')).toEqual({
+      ok: true,
+      canonicalPath: '123',
+      displayPath: '/123',
+      segments: ['123'],
     });
-    expect(badCodeRes.status).toBe(401);
-
-    // Valid secret code authenticates a fresh session
-    const enterRes = await fetch(`${baseUrl}/api/auth/enter-code`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ secretCode: created.secretCode }),
+    expect(parseCanonicalPath('/aj/23')).toEqual({
+      ok: true,
+      canonicalPath: 'aj/23',
+      displayPath: '/aj/23',
+      segments: ['aj', '23'],
     });
-    expect(enterRes.status).toBe(200);
-    const enteredCookies = extractCookieMap(enterRes.headers.getSetCookie());
-
-    // Generate separate collaborator secret code
-    const collabCodeRes = await fetch(
-      `${baseUrl}/api/pads/${created.pad.slug}/collaborator-code`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'OpenPad',
-          Cookie: formatCookieHeader(ownerCookies),
-        },
-        body: JSON.stringify({ action: 'generate' }),
-      },
-    );
-    expect(collabCodeRes.status).toBe(200);
-    const { collaboratorCode } = (await collabCodeRes.json()) as { collaboratorCode: string };
-    expect(collaboratorCode).toMatch(/^CO-/);
-
-    // Collaborator authenticates via collaborator code -> role COLLABORATOR (cannot manage/delete)
-    const collabEnterRes = await fetch(`${baseUrl}/api/auth/enter-code`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ secretCode: collaboratorCode }),
+    expect(parseCanonicalPath('/team/meeting/2026')).toEqual({
+      ok: true,
+      canonicalPath: 'team/meeting/2026',
+      displayPath: '/team/meeting/2026',
+      segments: ['team', 'meeting', '2026'],
     });
-    expect(collabEnterRes.status).toBe(200);
-    const collabData = (await collabEnterRes.json()) as { session: { role: string } };
-    expect(collabData.session.role).toBe('COLLABORATOR');
-    const collabCookies = extractCookieMap(collabEnterRes.headers.getSetCookie());
-
-    const collabPatch = await fetch(`${baseUrl}/api/pads/${created.pad.slug}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'OpenPad',
-        Cookie: formatCookieHeader(collabCookies),
-      },
-      body: JSON.stringify({ title: 'Unauthorized Rename' }),
-    });
-    expect(collabPatch.status).toBe(403);
-
-    // Regenerate owner secret code invalidates old owner code
-    const regenRes = await fetch(`${baseUrl}/api/pads/${created.pad.slug}/regenerate-code`, {
-      method: 'POST',
-      headers: {
-        'X-Requested-With': 'OpenPad',
-        Cookie: formatCookieHeader(ownerCookies),
-      },
-    });
-    expect(regenRes.status).toBe(200);
-    const { secretCode: newOwnerCode } = (await regenRes.json()) as { secretCode: string };
-    expect(newOwnerCode).not.toBe(created.secretCode);
-
-    const oldCodeRetry = await fetch(`${baseUrl}/api/auth/enter-code`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ secretCode: created.secretCode }),
-    });
-    expect(oldCodeRetry.status).toBe(401);
-
-    // Logout clears session
-    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
-      method: 'POST',
-      headers: {
-        'X-Requested-With': 'OpenPad',
-        Cookie: formatCookieHeader(enteredCookies),
-      },
-    });
-    expect(logoutRes.status).toBe(200);
+    expect(parseCanonicalPath('/../secret').ok).toBe(false);
+    expect(parseCanonicalPath('/aj//23').ok).toBe(false);
+    expect(parseCanonicalPath('/api/pads').ok).toBe(false);
+    expect(parseCanonicalPath('/bad$char').ok).toBe(false);
   });
 
-  it('enforces Password Protected mode with Argon2id and allows disabling password protection', async () => {
-    const createRes = await fetch(`${baseUrl}/api/auth/create-pad`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ title: 'Protected Spec', editorMode: 'RICH' }),
-    });
-    const { pad } = (await createRes.json()) as { pad: { slug: string } };
-    const ownerCookies = extractCookieMap(createRes.headers.getSetCookie());
+  it('Test 1-3: resolves root "/" immediately, persists edits across reconnect/refresh, and grants owner only to creator', async () => {
+    // First visit to "/" creates root pad and sets owner cookie
+    const first = await resolvePad(baseUrl, '/');
+    expect(first.status).toBe(201);
+    expect(first.data.created).toBe(true);
+    expect(first.data.pad.canonicalPath).toBe('root');
+    expect(first.data.pad.displayPath).toBe('/');
+    expect(first.data.isOwner).toBe(true);
+    expect(first.data.hasAccess).toBe(true);
 
-    // Switch to PASSWORD_PROTECTED
-    const patchRes = await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
+    const peer1 = await connectYjsPeer(baseUrl, '/', first.cookies);
+    peer1.doc.getText('plain').insert(0, 'Root notepad note');
+    await new Promise((r) => setTimeout(r, 150));
+
+    const saveRes = await fetch(`${baseUrl}/api/pads/${first.data.pad.id}/save`, {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'OpenPad',
+        Cookie: formatCookieHeader(first.cookies),
+      },
+    });
+    expect(saveRes.status).toBe(200);
+    peer1.disconnect();
+
+    // Second browser refreshes / visits "/" -> same document, NOT owner, sees persisted text
+    const second = await resolvePad(baseUrl, '/');
+    expect(second.status).toBe(200);
+    expect(second.data.created).toBe(false);
+    expect(second.data.pad.id).toBe(first.data.pad.id);
+    expect(second.data.isOwner).toBe(false);
+    expect(second.data.hasAccess).toBe(true);
+
+    const peer2 = await connectYjsPeer(baseUrl, '/', second.cookies);
+    await new Promise((r) => setTimeout(r, 150));
+    expect(peer2.doc.getText('plain').toString()).toBe('Root notepad note');
+    peer2.disconnect();
+  });
+
+  it('Test 4-7: isolates /123, /aj/23, /team/23, /team/meeting and syncs simultaneous edits on /aj/23', async () => {
+    const p123 = await resolvePad(baseUrl, '/123');
+    const paj23 = await resolvePad(baseUrl, '/aj/23');
+    const pteam23 = await resolvePad(baseUrl, '/team/23');
+    const pmeeting = await resolvePad(baseUrl, '/team/meeting');
+
+    expect(p123.data.pad.id).not.toBe(paj23.data.pad.id);
+    expect(paj23.data.pad.id).not.toBe(pteam23.data.pad.id);
+    expect(pteam23.data.pad.id).not.toBe(pmeeting.data.pad.id);
+
+    // Two browsers open /aj/23 and edit simultaneously
+    const browserA = await connectYjsPeer(baseUrl, '/aj/23', paj23.cookies);
+    const secondVisit = await resolvePad(baseUrl, '/aj/23');
+    const browserB = await connectYjsPeer(baseUrl, '/aj/23', secondVisit.cookies);
+
+    browserA.doc.getText('plain').insert(0, 'Alpha ');
+    await new Promise((r) => setTimeout(r, 150));
+    browserB.doc.getText('plain').insert(6, 'Beta');
+    await new Promise((r) => setTimeout(r, 200));
+
+    expect(browserA.doc.getText('plain').toString()).toBe('Alpha Beta');
+    expect(browserB.doc.getText('plain').toString()).toBe('Alpha Beta');
+
+    // /123 and /team/23 remain completely empty
+    const p123Content = await fetch(`${baseUrl}/api/pads/${p123.data.pad.id}/content`, {
+      headers: { Cookie: formatCookieHeader(p123.cookies) },
+    });
+    expect(((await p123Content.json()) as { text: string }).text).toBe('');
+
+    const pteam23Content = await fetch(`${baseUrl}/api/pads/${pteam23.data.pad.id}/content`, {
+      headers: { Cookie: formatCookieHeader(pteam23.cookies) },
+    });
+    expect(((await pteam23Content.json()) as { text: string }).text).toBe('');
+
+    browserA.disconnect();
+    browserB.disconnect();
+  });
+
+  it('Test 8-9: applies Private mode, Argon2id password protection, and read-only WebSocket enforcement', async () => {
+    const created = await resolvePad(baseUrl, '/engineering/notes');
+    const ownerCookieHeader = formatCookieHeader(created.cookies);
+    const padId = created.data.pad.id;
+
+    // Non-owner cannot change settings
+    const guestAttempt = await fetch(`${baseUrl}/api/pads/${padId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
+      body: JSON.stringify({ title: 'Hijack' }),
+    });
+    expect(guestAttempt.status).toBe(403);
+
+    // Owner sets pad to PRIVATE -> unauthorized visitor cannot join WebSocket or fetch content
+    const privRes = await fetch(`${baseUrl}/api/pads/${padId}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'OpenPad',
-        Cookie: formatCookieHeader(ownerCookies),
+        Cookie: ownerCookieHeader,
+      },
+      body: JSON.stringify({ visibility: 'PRIVATE' }),
+    });
+    expect(privRes.status).toBe(200);
+
+    const visitor = await resolvePad(baseUrl, '/engineering/notes');
+    expect(visitor.data.hasAccess).toBe(false);
+    expect(visitor.data.requiresOwnerAuth).toBe(true);
+    await expect(connectYjsPeer(baseUrl, '/engineering/notes')).rejects.toThrow();
+
+    // Owner creates explicit invite link for Private pad -> visitor redeems and gains access
+    const inviteRes = await fetch(`${baseUrl}/api/pads/${padId}/invite`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'OpenPad',
+        Cookie: ownerCookieHeader,
+      },
+      body: JSON.stringify({ action: 'generate', permission: 'READ' }),
+    });
+    const { inviteToken } = (await inviteRes.json()) as { inviteToken: string };
+    const invited = await resolvePad(baseUrl, '/engineering/notes', {}, inviteToken);
+    expect(invited.data.hasAccess).toBe(true);
+    expect(invited.data.canEdit).toBe(false);
+
+    // Invited READ-ONLY peer's WebSocket writes are rejected by the server
+    const ownerPeer = await connectYjsPeer(baseUrl, '/engineering/notes', created.cookies);
+    const readOnlyPeer = await connectYjsPeer(baseUrl, '/engineering/notes', invited.cookies);
+    readOnlyPeer.doc.getText('plain').insert(0, 'ILLEGAL WRITE');
+    await new Promise((r) => setTimeout(r, 200));
+    expect(ownerPeer.doc.getText('plain').toString()).toBe('');
+    ownerPeer.disconnect();
+    readOnlyPeer.disconnect();
+
+    // Owner switches to PASSWORD_PROTECTED -> Argon2id unlock works
+    await fetch(`${baseUrl}/api/pads/${padId}`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'OpenPad',
+        Cookie: ownerCookieHeader,
       },
       body: JSON.stringify({
         visibility: 'PASSWORD_PROTECTED',
-        password: 'openpad-secret-pass',
+        password: 'url-pad-password',
+        linkAccessEnabled: true,
+        allowEditing: true,
       }),
     });
-    expect(patchRes.status).toBe(200);
 
-    // Visitor link sees locked=true
-    const lockedRes = await fetch(`${baseUrl}/api/pads/${pad.slug}`);
-    const lockedJson = (await lockedRes.json()) as { locked: boolean };
-    expect(lockedJson.locked).toBe(true);
+    const lockedCheck = await resolvePad(baseUrl, '/engineering/notes');
+    expect(lockedCheck.data.locked).toBe(true);
 
-    // Wrong password rejected
-    const wrongRes = await fetch(`${baseUrl}/api/pads/${pad.slug}/unlock`, {
+    const badPass = await fetch(`${baseUrl}/api/pads/${padId}/unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
       body: JSON.stringify({ password: 'wrong' }),
     });
-    expect(wrongRes.status).toBe(401);
+    expect(badPass.status).toBe(401);
 
-    // Correct password unlocks
-    const okRes = await fetch(`${baseUrl}/api/pads/${pad.slug}/unlock`, {
+    const goodPass = await fetch(`${baseUrl}/api/pads/${padId}/unlock`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ password: 'openpad-secret-pass' }),
+      body: JSON.stringify({ password: 'url-pad-password' }),
     });
-    expect(okRes.status).toBe(200);
-    const visitorCookies = extractCookieMap(okRes.headers.getSetCookie());
+    expect(goodPass.status).toBe(200);
+  });
 
-    const unlockedGet = await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
-      headers: { Cookie: formatCookieHeader(visitorCookies) },
-    });
-    const unlockedJson = (await unlockedGet.json()) as { locked: boolean; hasAccess: boolean };
-    expect(unlockedJson.locked).toBe(false);
-    expect(unlockedJson.hasAccess).toBe(true);
+  it('Test 10-12: switches editor mode preserving content, restores version preserving history, recovers ownership, and exports Markdown', async () => {
+    const created = await resolvePad(baseUrl, '/projects/openpad/discussion');
+    const padId = created.data.pad.id;
+    let ownerCookies = created.cookies;
 
-    // Owner disables password protection -> Unlisted
-    const disableRes = await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
-      method: 'PATCH',
+    const peer = await connectYjsPeer(baseUrl, '/projects/openpad/discussion', ownerCookies);
+    peer.doc.getText('plain').insert(0, 'Version One');
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Checkpoint v2
+    const snapRes = await fetch(`${baseUrl}/api/pads/${padId}/snapshots`, {
+      method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'OpenPad',
         Cookie: formatCookieHeader(ownerCookies),
       },
-      body: JSON.stringify({ visibility: 'UNLISTED', disablePassword: true }),
+      body: JSON.stringify({ summary: 'Baseline' }),
     });
-    expect(disableRes.status).toBe(200);
-    const disabledPad = (await disableRes.json()) as { pad: { hasPassword: boolean; visibility: string } };
-    expect(disabledPad.pad.hasPassword).toBe(false);
-    expect(disabledPad.pad.visibility).toBe('UNLISTED');
-  });
+    const { snapshot: v2 } = (await snapRes.json()) as { snapshot: { id: string } };
 
-  it('enforces read-only WebSocket permissions, concurrent Yjs sync, mode migration, reconnection, and version restore', async () => {
-    const createRes = await fetch(`${baseUrl}/api/auth/create-pad`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
-      body: JSON.stringify({ title: 'Team Doc', editorMode: 'PLAIN' }),
-    });
-    const { pad } = (await createRes.json()) as { pad: { slug: string } };
-    const ownerCookies = extractCookieMap(createRes.headers.getSetCookie());
-    const ownerCookieHeader = formatCookieHeader(ownerCookies);
-
-    // Enable UNLISTED link access with editing allowed
-    await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'OpenPad',
-        Cookie: ownerCookieHeader,
-      },
-      body: JSON.stringify({ visibility: 'UNLISTED', linkAccessEnabled: true, allowEditing: true }),
-    });
-
-    const ownerPeer = await connectYjsPeer(baseUrl, pad.slug, ownerCookieHeader);
-    const guestPeer = await connectYjsPeer(baseUrl, pad.slug);
-
-    // Concurrent edits converge
-    ownerPeer.doc.getText('plain').insert(0, 'Hello ');
+    // Edit further
+    peer.doc.getText('plain').insert(11, ' + Unwanted');
     await new Promise((r) => setTimeout(r, 150));
-    guestPeer.doc.getText('plain').insert(6, 'OpenPad');
-    await new Promise((r) => setTimeout(r, 200));
-    expect(ownerPeer.doc.getText('plain').toString()).toBe('Hello OpenPad');
-    expect(guestPeer.doc.getText('plain').toString()).toBe('Hello OpenPad');
 
-    // Create manual snapshot
-    const snapRes = await fetch(`${baseUrl}/api/pads/${pad.slug}/snapshots`, {
+    // Restore v2 -> document reverts cleanly and earlier snapshots remain in history
+    const restoreRes = await fetch(`${baseUrl}/api/pads/${padId}/snapshots/${v2.id}/restore`, {
       method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'OpenPad',
-        Cookie: ownerCookieHeader,
-      },
-      body: JSON.stringify({ summary: 'Checkpoint' }),
+      headers: { 'X-Requested-With': 'OpenPad', Cookie: formatCookieHeader(ownerCookies) },
     });
-    const { snapshot: snap } = (await snapRes.json()) as { snapshot: { id: string } };
+    expect(restoreRes.status).toBe(200);
+    await new Promise((r) => setTimeout(r, 180));
+    expect(peer.doc.getText('plain').toString()).toBe('Version One');
 
-    // Set read-only for collaborators -> guest WebSocket writes are blocked server-side!
-    await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
+    const snapsAfter = await fetch(`${baseUrl}/api/pads/${padId}/snapshots`, {
+      headers: { Cookie: formatCookieHeader(ownerCookies) },
+    });
+    const { snapshots } = (await snapsAfter.json()) as { snapshots: Array<{ summary: string }> };
+    expect(snapshots.length).toBeGreaterThanOrEqual(3);
+
+    // Mode switch PLAIN -> RICH preserves text
+    const modeRes = await fetch(`${baseUrl}/api/pads/${padId}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'OpenPad',
-        Cookie: ownerCookieHeader,
-      },
-      body: JSON.stringify({ allowEditing: false }),
-    });
-    await new Promise((r) => setTimeout(r, 100));
-
-    guestPeer.doc.getText('plain').insert(0, 'BLOCKED ');
-    await new Promise((r) => setTimeout(r, 200));
-    // Owner doc on server must NOT accept the blocked write
-    expect(ownerPeer.doc.getText('plain').toString()).toBe('Hello OpenPad');
-
-    // Switch mode PLAIN -> RICH preserves content
-    const modeRes = await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
-      method: 'PATCH',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'OpenPad',
-        Cookie: ownerCookieHeader,
+        Cookie: formatCookieHeader(ownerCookies),
       },
       body: JSON.stringify({ editorMode: 'RICH' }),
     });
     expect(modeRes.status).toBe(200);
 
-    const contentAfterSwitch = await fetch(`${baseUrl}/api/pads/${pad.slug}/content`, {
-      headers: { Cookie: ownerCookieHeader },
+    const richContent = await fetch(`${baseUrl}/api/pads/${padId}/content`, {
+      headers: { Cookie: formatCookieHeader(ownerCookies) },
     });
-    const richJson = (await contentAfterSwitch.json()) as { editorMode: string; text: string };
+    const richJson = (await richContent.json()) as { text: string; editorMode: string };
     expect(richJson.editorMode).toBe('RICH');
-    expect(richJson.text).toContain('Hello OpenPad');
+    expect(richJson.text).toContain('Version One');
 
-    // Restore snapshot after switching back to PLAIN
-    await fetch(`${baseUrl}/api/pads/${pad.slug}`, {
+    // Generate & use Owner Recovery Key from a fresh browser without cookies
+    const recGenRes = await fetch(`${baseUrl}/api/pads/${padId}/recovery-key`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'OpenPad', Cookie: formatCookieHeader(ownerCookies) },
+    });
+    const { recoveryKey } = (await recGenRes.json()) as { recoveryKey: string };
+    expect(recoveryKey).toMatch(/^OPR-/);
+
+    const claimRes = await fetch(`${baseUrl}/api/pads/${padId}/recover`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'OpenPad' },
+      body: JSON.stringify({ recoveryKey }),
+    });
+    expect(claimRes.status).toBe(200);
+    const claimedJson = (await claimRes.json()) as { isOwner: boolean };
+    expect(claimedJson.isOwner).toBe(true);
+    ownerCookies = extractCookieMap(claimRes.headers.getSetCookie());
+
+    // Old owner cookies are invalidated once ownership is recovered
+    const staleAttempt = await fetch(`${baseUrl}/api/pads/${padId}`, {
       method: 'PATCH',
       headers: {
         'Content-Type': 'application/json',
         'X-Requested-With': 'OpenPad',
-        Cookie: ownerCookieHeader,
+        Cookie: formatCookieHeader(created.cookies),
       },
-      body: JSON.stringify({ editorMode: 'PLAIN' }),
+      body: JSON.stringify({ title: 'Stale' }),
     });
-    ownerPeer.doc.getText('plain').insert(ownerPeer.doc.getText('plain').length, ' Extra');
-    await new Promise((r) => setTimeout(r, 150));
+    expect(staleAttempt.status).toBe(403);
 
-    const restoreRes = await fetch(`${baseUrl}/api/pads/${pad.slug}/snapshots/${snap.id}/restore`, {
-      method: 'POST',
-      headers: { 'X-Requested-With': 'OpenPad', Cookie: ownerCookieHeader },
-    });
-    expect(restoreRes.status).toBe(200);
-    await new Promise((r) => setTimeout(r, 200));
-    expect(ownerPeer.doc.getText('plain').toString()).toBe('Hello OpenPad');
+    // Export Markdown test
+    const md = convertToMarkdown('Discussion', 'RICH', 'Version One', '<p>Version <strong>One</strong></p>');
+    expect(md).toContain('# Discussion');
+    expect(md).toContain('**One**');
 
-    ownerPeer.disconnect();
-    guestPeer.disconnect();
-  });
-
-  it('exports plain and rich text cleanly to Markdown', () => {
-    const plainMd = convertToMarkdown('Notes', 'PLAIN', 'Line 1\nLine 2', '');
-    expect(plainMd).toContain('# Notes');
-    expect(plainMd).toContain('Line 1\nLine 2');
-
-    const richMd = convertToMarkdown(
-      'Rich Doc',
-      'RICH',
-      'Heading\nBold',
-      '<h2>Section</h2><p>Hello <strong>world</strong></p>',
-    );
-    expect(richMd).toContain('# Rich Doc');
-    expect(richMd).toContain('## Section');
-    expect(richMd).toContain('**world**');
+    peer.disconnect();
   });
 });

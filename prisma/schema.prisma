@@ -1,5 +1,5 @@
 // External scale-out Prisma schema matching OpenPad's normalized SQLite schema
-// Models: Pad, PadAccess, PadSnapshot, PadActivity, AnonymousSession, DocumentUpdate
+// Models: Pad, PadAccess, PadSnapshot, DocumentUpdate, PadActivity, AnonymousSession
 
 generator client {
   provider = "prisma-client-js"
@@ -16,34 +16,35 @@ enum EditorMode {
 }
 
 enum PadVisibility {
-  PRIVATE
-  UNLISTED
   PUBLIC
+  UNLISTED
+  PRIVATE
   PASSWORD_PROTECTED
 }
 
 enum AccessType {
   PASSWORD_GRANT
-  COLLABORATOR_CODE
-  OWNER
+  INVITE_SESSION
+  OWNER_GRANT
 }
 
-enum SessionRole {
-  OWNER
-  COLLABORATOR
+enum AccessPermission {
+  READ
+  EDIT
+  ADMIN
 }
 
 model Pad {
   id                   String        @id @default(uuid())
-  slug                 String        @unique
+  canonicalPath        String        @unique
   title                String
   editorMode           EditorMode    @default(PLAIN)
-  visibility           PadVisibility @default(PRIVATE)
+  visibility           PadVisibility @default(UNLISTED)
   passwordHash         String?
-  ownerCodeHash        String        @unique
-  collaboratorCodeHash String?       @unique
+  ownerTokenHash       String
+  recoveryKeyHash      String?
   collaborationEnabled Boolean       @default(true)
-  linkAccessEnabled    Boolean       @default(false)
+  linkAccessEnabled    Boolean       @default(true)
   allowEditing         Boolean       @default(true)
   autoSaveEnabled      Boolean       @default(true)
   createdAt            DateTime      @default(now())
@@ -53,22 +54,24 @@ model Pad {
   documentUpdates DocumentUpdate[]
   snapshots       PadSnapshot[]
   accessList      PadAccess[]
-  sessions        AnonymousSession[]
   activities      PadActivity[]
 
   @@index([visibility, updatedAt(sort: Desc)])
   @@index([expiresAt])
 }
 
-model DocumentUpdate {
-  id         BigInt   @id @default(autoincrement())
-  padId      String
-  updateBlob Bytes
-  createdAt  DateTime @default(now())
+model PadAccess {
+  id          String           @id @default(uuid())
+  padId       String
+  tokenHash   String           @unique
+  accessType  AccessType
+  permissions AccessPermission @default(EDIT)
+  expiresAt   DateTime
+  createdAt   DateTime         @default(now())
 
   pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
 
-  @@index([padId, id])
+  @@index([padId, tokenHash])
 }
 
 model PadSnapshot {
@@ -87,35 +90,15 @@ model PadSnapshot {
   @@index([padId, version(sort: Desc)])
 }
 
-model PadAccess {
-  id         String     @id @default(uuid())
+model DocumentUpdate {
+  id         BigInt   @id @default(autoincrement())
   padId      String
-  tokenHash  String     @unique
-  accessType AccessType
-  canEdit    Boolean    @default(true)
-  expiresAt  DateTime
-  createdAt  DateTime   @default(now())
+  updateData Bytes
+  createdAt  DateTime @default(now())
 
   pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
 
-  @@index([padId, tokenHash])
-}
-
-model AnonymousSession {
-  id               String      @id @default(uuid())
-  padId            String
-  sessionTokenHash String      @unique
-  role             SessionRole
-  canEdit          Boolean     @default(true)
-  displayName      String
-  color            String
-  expiresAt        DateTime
-  createdAt        DateTime    @default(now())
-
-  pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
-
-  @@index([sessionTokenHash])
-  @@index([padId])
+  @@index([padId, id])
 }
 
 model PadActivity {
@@ -129,4 +112,15 @@ model PadActivity {
   pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
 
   @@index([padId, createdAt(sort: Desc)])
+}
+
+model AnonymousSession {
+  id          String   @id @default(uuid())
+  tokenHash   String   @unique
+  displayName String
+  color       String
+  createdAt   DateTime @default(now())
+  expiresAt   DateTime
+
+  @@index([tokenHash])
 }

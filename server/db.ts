@@ -8,14 +8,13 @@ import type {
   PadMetadata,
   PadSnapshotItem,
   PadVisibility,
-  SessionRole,
 } from '../shared/types.ts';
 import { generateId } from './security.ts';
 
 export interface PadRecord extends PadMetadata {
   passwordHash: string | null;
-  ownerCodeHash: string;
-  collaboratorCodeHash: string | null;
+  ownerTokenHash: string;
+  recoveryKeyHash: string | null;
 }
 
 export interface SnapshotRecord extends PadSnapshotItem {
@@ -23,7 +22,7 @@ export interface SnapshotRecord extends PadSnapshotItem {
 }
 
 export interface AnonymousSessionRecord extends AnonymousSessionInfo {
-  sessionTokenHash: string;
+  tokenHash: string;
 }
 
 export class OpenPadDatabase {
@@ -48,12 +47,11 @@ export class OpenPadDatabase {
     `);
 
     const cols = this.db.prepare(`PRAGMA table_info(pads)`).all() as Array<{ name: string }>;
-    if (cols.length > 0 && !cols.some((c) => c.name === 'owner_code_hash')) {
+    if (cols.length > 0 && !cols.some((c) => c.name === 'canonical_path')) {
       this.db.exec(`
         DROP TABLE IF EXISTS pad_activities;
         DROP TABLE IF EXISTS pad_access;
         DROP TABLE IF EXISTS pad_snapshots;
-        DROP TABLE IF EXISTS pad_yjs_updates;
         DROP TABLE IF EXISTS document_updates;
         DROP TABLE IF EXISTS anonymous_sessions;
         DROP TABLE IF EXISTS pads;
@@ -63,15 +61,15 @@ export class OpenPadDatabase {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS pads (
         id TEXT PRIMARY KEY,
-        slug TEXT NOT NULL UNIQUE,
+        canonical_path TEXT NOT NULL UNIQUE,
         title TEXT NOT NULL,
         editor_mode TEXT NOT NULL CHECK (editor_mode IN ('PLAIN', 'RICH')),
-        visibility TEXT NOT NULL CHECK (visibility IN ('PRIVATE', 'UNLISTED', 'PUBLIC', 'PASSWORD_PROTECTED')),
+        visibility TEXT NOT NULL CHECK (visibility IN ('PUBLIC', 'UNLISTED', 'PRIVATE', 'PASSWORD_PROTECTED')),
         password_hash TEXT,
-        owner_code_hash TEXT NOT NULL UNIQUE,
-        collaborator_code_hash TEXT UNIQUE,
+        owner_token_hash TEXT NOT NULL,
+        recovery_key_hash TEXT,
         collaboration_enabled INTEGER NOT NULL DEFAULT 1,
-        link_access_enabled INTEGER NOT NULL DEFAULT 0,
+        link_access_enabled INTEGER NOT NULL DEFAULT 1,
         allow_editing INTEGER NOT NULL DEFAULT 1,
         auto_save_enabled INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL,
@@ -79,16 +77,14 @@ export class OpenPadDatabase {
         expires_at TEXT
       );
 
-      CREATE INDEX IF NOT EXISTS idx_pads_slug ON pads(slug);
-      CREATE INDEX IF NOT EXISTS idx_pads_owner_code_hash ON pads(owner_code_hash);
-      CREATE INDEX IF NOT EXISTS idx_pads_collab_code_hash ON pads(collaborator_code_hash);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pads_canonical_path ON pads(canonical_path);
       CREATE INDEX IF NOT EXISTS idx_pads_visibility_updated ON pads(visibility, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_pads_expires_at ON pads(expires_at);
 
       CREATE TABLE IF NOT EXISTS document_updates (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         pad_id TEXT NOT NULL,
-        update_blob BLOB NOT NULL,
+        update_data BLOB NOT NULL,
         created_at TEXT NOT NULL,
         FOREIGN KEY (pad_id) REFERENCES pads(id) ON DELETE CASCADE
       );
@@ -114,8 +110,8 @@ export class OpenPadDatabase {
         id TEXT PRIMARY KEY,
         pad_id TEXT NOT NULL,
         token_hash TEXT NOT NULL UNIQUE,
-        access_type TEXT NOT NULL CHECK (access_type IN ('PASSWORD_GRANT', 'COLLABORATOR_CODE', 'OWNER')),
-        can_edit INTEGER NOT NULL DEFAULT 1,
+        access_type TEXT NOT NULL CHECK (access_type IN ('PASSWORD_GRANT', 'INVITE_SESSION', 'OWNER_GRANT')),
+        permissions TEXT NOT NULL CHECK (permissions IN ('READ', 'EDIT', 'ADMIN')),
         expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL,
         FOREIGN KEY (pad_id) REFERENCES pads(id) ON DELETE CASCADE
@@ -125,19 +121,14 @@ export class OpenPadDatabase {
 
       CREATE TABLE IF NOT EXISTS anonymous_sessions (
         id TEXT PRIMARY KEY,
-        pad_id TEXT NOT NULL,
-        session_token_hash TEXT NOT NULL UNIQUE,
-        role TEXT NOT NULL CHECK (role IN ('OWNER', 'COLLABORATOR')),
-        can_edit INTEGER NOT NULL DEFAULT 1,
+        token_hash TEXT NOT NULL UNIQUE,
         display_name TEXT NOT NULL,
         color TEXT NOT NULL,
-        expires_at TEXT NOT NULL,
         created_at TEXT NOT NULL,
-        FOREIGN KEY (pad_id) REFERENCES pads(id) ON DELETE CASCADE
+        expires_at TEXT NOT NULL
       );
 
-      CREATE INDEX IF NOT EXISTS idx_anonymous_sessions_token ON anonymous_sessions(session_token_hash);
-      CREATE INDEX IF NOT EXISTS idx_anonymous_sessions_pad ON anonymous_sessions(pad_id);
+      CREATE INDEX IF NOT EXISTS idx_anonymous_sessions_token ON anonymous_sessions(token_hash);
 
       CREATE TABLE IF NOT EXISTS pad_activities (
         id TEXT PRIMARY KEY,
@@ -158,21 +149,23 @@ export class OpenPadDatabase {
   }
 
   private mapPadRow(row: Record<string, unknown>): PadRecord {
+    const canonicalPath = String(row.canonical_path);
     return {
       id: String(row.id),
-      slug: String(row.slug),
+      canonicalPath,
+      displayPath: canonicalPath === 'root' ? '/' : `/${canonicalPath}`,
       title: String(row.title),
       editorMode: row.editor_mode as EditorMode,
       visibility: row.visibility as PadVisibility,
       passwordHash: row.password_hash ? String(row.password_hash) : null,
-      ownerCodeHash: String(row.owner_code_hash),
-      collaboratorCodeHash: row.collaborator_code_hash ? String(row.collaborator_code_hash) : null,
+      ownerTokenHash: String(row.owner_token_hash),
+      recoveryKeyHash: row.recovery_key_hash ? String(row.recovery_key_hash) : null,
       collaborationEnabled: Boolean(row.collaboration_enabled),
       linkAccessEnabled: Boolean(row.link_access_enabled),
       allowEditing: Boolean(row.allow_editing),
       autoSaveEnabled: Boolean(row.auto_save_enabled),
-      hasCollaboratorCode: Boolean(row.collaborator_code_hash),
       hasPassword: Boolean(row.password_hash),
+      hasOwnerRecoveryKey: Boolean(row.recovery_key_hash),
       createdAt: String(row.created_at),
       updatedAt: String(row.updated_at),
       expiresAt: row.expires_at ? String(row.expires_at) : null,
@@ -185,83 +178,80 @@ export class OpenPadDatabase {
       .prepare(`DELETE FROM pads WHERE expires_at IS NOT NULL AND expires_at <= ?`)
       .run(now);
     this.db.prepare(`DELETE FROM anonymous_sessions WHERE expires_at <= ?`).run(now);
+    this.db.prepare(`DELETE FROM pad_access WHERE expires_at <= ?`).run(now);
     return Number(res.changes || 0);
   }
 
-  createPad(input: {
+  /**
+   * Resolves an existing pad by canonical path OR atomically creates it on first visit.
+   * Safe under concurrent first-visit races thanks to UNIQUE(canonical_path) + INSERT OR IGNORE.
+   */
+  resolveOrCreatePad(input: {
     id: string;
-    slug: string;
+    canonicalPath: string;
     title: string;
     editorMode: EditorMode;
-    visibility: PadVisibility;
-    ownerCodeHash: string;
-    collaboratorCodeHash?: string | null;
-    collaborationEnabled?: boolean;
-    linkAccessEnabled?: boolean;
-    allowEditing?: boolean;
-    autoSaveEnabled?: boolean;
-    expiresAt: string | null;
+    ownerTokenHash: string;
     initialYjsState: Uint8Array;
-  }): PadRecord {
-    const now = new Date().toISOString();
-    const collabEnabled = input.collaborationEnabled ?? true;
-    const linkEnabled = input.linkAccessEnabled ?? false;
-    const allowEdit = input.allowEditing ?? true;
-    const autoSave = input.autoSaveEnabled ?? true;
+  }): { pad: PadRecord; created: boolean } {
+    const existing = this.getPadByCanonicalPath(input.canonicalPath);
+    if (existing) {
+      return { pad: existing, created: false };
+    }
 
-    this.db.exec('BEGIN');
+    const now = new Date().toISOString();
+    let inserted = false;
+
+    this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db
+      const insertRes = this.db
         .prepare(
-          `INSERT INTO pads (
-             id, slug, title, editor_mode, visibility, password_hash,
-             owner_code_hash, collaborator_code_hash,
+          `INSERT OR IGNORE INTO pads (
+             id, canonical_path, title, editor_mode, visibility, password_hash,
+             owner_token_hash, recovery_key_hash,
              collaboration_enabled, link_access_enabled, allow_editing, auto_save_enabled,
              created_at, updated_at, expires_at
            )
-           VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           VALUES (?, ?, ?, ?, 'UNLISTED', NULL, ?, NULL, 1, 1, 1, 1, ?, ?, NULL)`,
         )
         .run(
           input.id,
-          input.slug,
+          input.canonicalPath,
           input.title,
           input.editorMode,
-          input.visibility,
-          input.ownerCodeHash,
-          input.collaboratorCodeHash ?? null,
-          collabEnabled ? 1 : 0,
-          linkEnabled ? 1 : 0,
-          allowEdit ? 1 : 0,
-          autoSave ? 1 : 0,
+          input.ownerTokenHash,
           now,
           now,
-          input.expiresAt,
         );
 
-      this.db
-        .prepare(`INSERT INTO document_updates (pad_id, update_blob, created_at) VALUES (?, ?, ?)`)
-        .run(input.id, input.initialYjsState, now);
+      inserted = Number(insertRes.changes || 0) > 0;
 
-      this.db
-        .prepare(
-          `INSERT INTO pad_snapshots (id, pad_id, content_text, content_html, yjs_state, version, summary, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(generateId(), input.id, '', '', input.initialYjsState, 1, 'Initial pad created', now);
+      if (inserted) {
+        this.db
+          .prepare(`INSERT INTO document_updates (pad_id, update_data, created_at) VALUES (?, ?, ?)`)
+          .run(input.id, input.initialYjsState, now);
 
-      this.db
-        .prepare(
-          `INSERT INTO pad_activities (id, pad_id, action, actor_id, metadata, created_at)
-           VALUES (?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          generateId(),
-          input.id,
-          'PAD_CREATED',
-          'owner',
-          JSON.stringify({ editorMode: input.editorMode, visibility: input.visibility }),
-          now,
-        );
+        this.db
+          .prepare(
+            `INSERT INTO pad_snapshots (id, pad_id, content_text, content_html, yjs_state, version, summary, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(generateId(), input.id, '', '', input.initialYjsState, 1, 'Document initialized', now);
+
+        this.db
+          .prepare(
+            `INSERT INTO pad_activities (id, pad_id, action, actor_id, metadata, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            generateId(),
+            input.id,
+            'PAD_CREATED',
+            'owner',
+            JSON.stringify({ canonicalPath: input.canonicalPath }),
+            now,
+          );
+      }
 
       this.db.exec('COMMIT');
     } catch (err) {
@@ -269,13 +259,14 @@ export class OpenPadDatabase {
       throw err;
     }
 
-    return this.getPadById(input.id)!;
+    const pad = this.getPadByCanonicalPath(input.canonicalPath)!;
+    return { pad, created: inserted };
   }
 
-  getPadBySlug(slug: string): PadRecord | null {
-    const row = this.db.prepare(`SELECT * FROM pads WHERE slug = ?`).get(slug) as
-      | Record<string, unknown>
-      | undefined;
+  getPadByCanonicalPath(canonicalPath: string): PadRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM pads WHERE canonical_path = ?`)
+      .get(canonicalPath) as Record<string, unknown> | undefined;
     if (!row) return null;
     if (row.expires_at && String(row.expires_at) <= new Date().toISOString()) {
       this.deletePadById(String(row.id));
@@ -296,36 +287,6 @@ export class OpenPadDatabase {
     return this.mapPadRow(row);
   }
 
-  findPadBySecretCodeHash(codeHash: string): { pad: PadRecord; role: SessionRole } | null {
-    const ownerRow = this.db
-      .prepare(`SELECT * FROM pads WHERE owner_code_hash = ? LIMIT 1`)
-      .get(codeHash) as Record<string, unknown> | undefined;
-
-    if (ownerRow) {
-      const pad = this.mapPadRow(ownerRow);
-      if (pad.expiresAt && pad.expiresAt <= new Date().toISOString()) {
-        this.deletePadById(pad.id);
-        return null;
-      }
-      return { pad, role: 'OWNER' };
-    }
-
-    const collabRow = this.db
-      .prepare(`SELECT * FROM pads WHERE collaborator_code_hash = ? LIMIT 1`)
-      .get(codeHash) as Record<string, unknown> | undefined;
-
-    if (collabRow) {
-      const pad = this.mapPadRow(collabRow);
-      if (pad.expiresAt && pad.expiresAt <= new Date().toISOString()) {
-        this.deletePadById(pad.id);
-        return null;
-      }
-      return { pad, role: 'COLLABORATOR' };
-    }
-
-    return null;
-  }
-
   updatePadSettings(
     padId: string,
     updates: {
@@ -334,9 +295,9 @@ export class OpenPadDatabase {
       visibility?: PadVisibility;
       passwordHash?: string | null;
       hasPasswordUpdate?: boolean;
-      ownerCodeHash?: string;
-      collaboratorCodeHash?: string | null;
-      hasCollaboratorCodeUpdate?: boolean;
+      ownerTokenHash?: string;
+      recoveryKeyHash?: string | null;
+      hasRecoveryKeyUpdate?: boolean;
       collaborationEnabled?: boolean;
       linkAccessEnabled?: boolean;
       allowEditing?: boolean;
@@ -355,10 +316,10 @@ export class OpenPadDatabase {
     const nextPasswordHash = updates.hasPasswordUpdate
       ? (updates.passwordHash ?? null)
       : existing.passwordHash;
-    const nextOwnerCodeHash = updates.ownerCodeHash ?? existing.ownerCodeHash;
-    const nextCollabCodeHash = updates.hasCollaboratorCodeUpdate
-      ? (updates.collaboratorCodeHash ?? null)
-      : existing.collaboratorCodeHash;
+    const nextOwnerTokenHash = updates.ownerTokenHash ?? existing.ownerTokenHash;
+    const nextRecoveryHash = updates.hasRecoveryKeyUpdate
+      ? (updates.recoveryKeyHash ?? null)
+      : existing.recoveryKeyHash;
     const nextCollabEnabled =
       updates.collaborationEnabled !== undefined
         ? updates.collaborationEnabled
@@ -382,8 +343,8 @@ export class OpenPadDatabase {
            editor_mode = ?,
            visibility = ?,
            password_hash = ?,
-           owner_code_hash = ?,
-           collaborator_code_hash = ?,
+           owner_token_hash = ?,
+           recovery_key_hash = ?,
            collaboration_enabled = ?,
            link_access_enabled = ?,
            allow_editing = ?,
@@ -397,8 +358,8 @@ export class OpenPadDatabase {
         nextMode,
         nextVisibility,
         nextPasswordHash,
-        nextOwnerCodeHash,
-        nextCollabCodeHash,
+        nextOwnerTokenHash,
+        nextRecoveryHash,
         nextCollabEnabled ? 1 : 0,
         nextLinkEnabled ? 1 : 0,
         nextAllowEditing ? 1 : 0,
@@ -414,13 +375,6 @@ export class OpenPadDatabase {
         .run(padId);
     }
 
-    // Propagate allowEditing to existing collaborator sessions
-    if (updates.allowEditing !== undefined) {
-      this.db
-        .prepare(`UPDATE anonymous_sessions SET can_edit = ? WHERE pad_id = ? AND role = 'COLLABORATOR'`)
-        .run(nextAllowEditing ? 1 : 0, padId);
-    }
-
     return this.getPadById(padId);
   }
 
@@ -431,10 +385,7 @@ export class OpenPadDatabase {
 
   // Anonymous Sessions
   createAnonymousSession(input: {
-    padId: string;
-    sessionTokenHash: string;
-    role: SessionRole;
-    canEdit: boolean;
+    tokenHash: string;
     displayName: string;
     color: string;
     expiresAt: string;
@@ -443,46 +394,32 @@ export class OpenPadDatabase {
     const id = generateId();
     this.db
       .prepare(
-        `INSERT INTO anonymous_sessions (id, pad_id, session_token_hash, role, can_edit, display_name, color, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO anonymous_sessions (id, token_hash, display_name, color, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
       )
-      .run(
-        id,
-        input.padId,
-        input.sessionTokenHash,
-        input.role,
-        input.canEdit ? 1 : 0,
-        input.displayName,
-        input.color,
-        input.expiresAt,
-        now,
-      );
+      .run(id, input.tokenHash, input.displayName, input.color, now, input.expiresAt);
 
     return {
       id,
-      padId: input.padId,
-      sessionTokenHash: input.sessionTokenHash,
-      role: input.role,
-      canEdit: input.canEdit,
+      tokenHash: input.tokenHash,
+      role: 'COLLABORATOR',
       displayName: input.displayName,
       color: input.color,
       expiresAt: input.expiresAt,
     };
   }
 
-  getAnonymousSessionByTokenHash(sessionTokenHash: string): AnonymousSessionRecord | null {
+  getAnonymousSessionByTokenHash(tokenHash: string): AnonymousSessionRecord | null {
     const now = new Date().toISOString();
     const row = this.db
-      .prepare(`SELECT * FROM anonymous_sessions WHERE session_token_hash = ? AND expires_at > ? LIMIT 1`)
-      .get(sessionTokenHash, now) as Record<string, unknown> | undefined;
+      .prepare(`SELECT * FROM anonymous_sessions WHERE token_hash = ? AND expires_at > ? LIMIT 1`)
+      .get(tokenHash, now) as Record<string, unknown> | undefined;
 
     if (!row) return null;
     return {
       id: String(row.id),
-      padId: String(row.pad_id),
-      sessionTokenHash: String(row.session_token_hash),
-      role: row.role as SessionRole,
-      canEdit: Boolean(row.can_edit),
+      tokenHash: String(row.token_hash),
+      role: 'COLLABORATOR',
       displayName: String(row.display_name),
       color: String(row.color),
       expiresAt: String(row.expires_at),
@@ -505,34 +442,18 @@ export class OpenPadDatabase {
     }
   }
 
-  deleteAnonymousSessionByTokenHash(sessionTokenHash: string): void {
-    this.db.prepare(`DELETE FROM anonymous_sessions WHERE session_token_hash = ?`).run(sessionTokenHash);
-  }
-
-  revokeCollaboratorSessions(padId: string): void {
-    this.db
-      .prepare(`DELETE FROM anonymous_sessions WHERE pad_id = ? AND role = 'COLLABORATOR'`)
-      .run(padId);
-  }
-
-  revokeAllOtherSessions(padId: string, keepSessionTokenHash?: string): void {
-    if (keepSessionTokenHash) {
-      this.db
-        .prepare(`DELETE FROM anonymous_sessions WHERE pad_id = ? AND session_token_hash != ?`)
-        .run(padId, keepSessionTokenHash);
-    } else {
-      this.db.prepare(`DELETE FROM anonymous_sessions WHERE pad_id = ?`).run(padId);
-    }
+  deleteAnonymousSessionByTokenHash(tokenHash: string): void {
+    this.db.prepare(`DELETE FROM anonymous_sessions WHERE token_hash = ?`).run(tokenHash);
   }
 
   // Document Updates (Yjs CRDT persistence)
-  appendYjsUpdate(padId: string, updateBlob: Uint8Array): string {
+  appendYjsUpdate(padId: string, updateData: Uint8Array): string {
     const now = new Date().toISOString();
     this.db.exec('BEGIN');
     try {
       this.db
-        .prepare(`INSERT INTO document_updates (pad_id, update_blob, created_at) VALUES (?, ?, ?)`)
-        .run(padId, updateBlob, now);
+        .prepare(`INSERT INTO document_updates (pad_id, update_data, created_at) VALUES (?, ?, ?)`)
+        .run(padId, updateData, now);
       this.db.prepare(`UPDATE pads SET updated_at = ? WHERE id = ?`).run(now, padId);
       this.db.exec('COMMIT');
     } catch (err) {
@@ -548,7 +469,7 @@ export class OpenPadDatabase {
     try {
       this.db.prepare(`DELETE FROM document_updates WHERE pad_id = ?`).run(padId);
       this.db
-        .prepare(`INSERT INTO document_updates (pad_id, update_blob, created_at) VALUES (?, ?, ?)`)
+        .prepare(`INSERT INTO document_updates (pad_id, update_data, created_at) VALUES (?, ?, ?)`)
         .run(padId, mergedState, now);
       this.db.exec('COMMIT');
     } catch (err) {
@@ -559,33 +480,12 @@ export class OpenPadDatabase {
 
   getYjsUpdates(padId: string): Uint8Array[] {
     const rows = this.db
-      .prepare(`SELECT update_blob FROM document_updates WHERE pad_id = ? ORDER BY id ASC`)
-      .all(padId) as { update_blob: Uint8Array }[];
-    return rows.map((r) => new Uint8Array(r.update_blob));
+      .prepare(`SELECT update_data FROM document_updates WHERE pad_id = ? ORDER BY id ASC`)
+      .all(padId) as { update_data: Uint8Array }[];
+    return rows.map((r) => new Uint8Array(r.update_data));
   }
 
   // Snapshots
-  getLatestSnapshot(padId: string): SnapshotRecord | null {
-    const row = this.db
-      .prepare(
-        `SELECT id, pad_id, content_text, content_html, yjs_state, version, summary, created_at
-         FROM pad_snapshots WHERE pad_id = ? ORDER BY version DESC LIMIT 1`,
-      )
-      .get(padId) as Record<string, unknown> | undefined;
-
-    if (!row) return null;
-    return {
-      id: String(row.id),
-      padId: String(row.pad_id),
-      contentText: String(row.content_text),
-      contentHtml: String(row.content_html),
-      yjsState: new Uint8Array(row.yjs_state as Uint8Array),
-      version: Number(row.version),
-      summary: String(row.summary),
-      createdAt: String(row.created_at),
-    };
-  }
-
   createSnapshot(input: {
     padId: string;
     contentText: string;
@@ -675,27 +575,40 @@ export class OpenPadDatabase {
   createAccessGrant(
     padId: string,
     tokenHash: string,
-    accessType: 'PASSWORD_GRANT' | 'COLLABORATOR_CODE' | 'OWNER',
-    canEdit: boolean,
+    accessType: 'PASSWORD_GRANT' | 'INVITE_SESSION' | 'OWNER_GRANT',
+    permissions: 'READ' | 'EDIT' | 'ADMIN',
     expiresAt: string,
   ): void {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        `INSERT INTO pad_access (id, pad_id, token_hash, access_type, can_edit, expires_at, created_at)
+        `INSERT INTO pad_access (id, pad_id, token_hash, access_type, permissions, expires_at, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(generateId(), padId, tokenHash, accessType, canEdit ? 1 : 0, expiresAt, now);
+      .run(generateId(), padId, tokenHash, accessType, permissions, expiresAt, now);
   }
 
-  hasValidAccessGrant(padId: string, tokenHash: string): boolean {
+  getAccessGrant(
+    padId: string,
+    tokenHash: string,
+  ): { accessType: string; permissions: 'READ' | 'EDIT' | 'ADMIN' } | null {
     const now = new Date().toISOString();
     const row = this.db
       .prepare(
-        `SELECT id FROM pad_access WHERE pad_id = ? AND token_hash = ? AND expires_at > ? LIMIT 1`,
+        `SELECT access_type, permissions FROM pad_access WHERE pad_id = ? AND token_hash = ? AND expires_at > ? LIMIT 1`,
       )
-      .get(padId, tokenHash, now) as { id: string } | undefined;
-    return Boolean(row);
+      .get(padId, tokenHash, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      accessType: String(row.access_type),
+      permissions: String(row.permissions) as 'READ' | 'EDIT' | 'ADMIN',
+    };
+  }
+
+  revokeInviteAccessGrants(padId: string): void {
+    this.db
+      .prepare(`DELETE FROM pad_access WHERE pad_id = ? AND access_type = 'INVITE_SESSION'`)
+      .run(padId);
   }
 
   // Activity Log

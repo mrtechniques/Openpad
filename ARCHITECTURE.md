@@ -4,14 +4,15 @@
 
 This runtime container provides Node.js v22 without Docker, PostgreSQL, or Redis daemons. OpenPad runs completely inside this environment:
 
-- **Frontend (`src/`)**: React 19 + TypeScript + Tailwind CSS v4 SPA.
-  - **Entry Screen (`EntryScreen.tsx`)**: Minimal secret-code gate (`Welcome to OpenPad`) with one-click `Create New Pad` secret-code generation and `Open Pad` verification.
-  - **Minimal Workspace (`PadWorkspace.tsx`)**: Full-viewport distraction-free editor (`PlainTextEditor.tsx` via `Y.Text` with no formatting toolbar; `RichTextEditor.tsx` via Tiptap + `Y.XmlFragment` + `CollaborationCursor`).
-  - **Organized Settings (`SettingsDrawer.tsx`)**: 10-section settings interface (`General`, `Privacy & Access`, `Editor`, `Collaboration`, `Sharing`, `Version History`, `Export`, `Document Lifetime`, `Appearance`, `Danger Zone`).
+- **Frontend (`src/`, `shared/path.ts`)**: React 19 + TypeScript + Tailwind CSS v4 SPA.
+  - **Catch-All URL Routing (`App.tsx`, `shared/path.ts`)**: Every valid URL path maps directly to an independent writing space (`/` → `root`, `/123` → `123`, `/aj/23` → `aj/23`, `/team/meeting/2026` → `team/meeting/2026`). Visiting `/` or any nested path immediately opens a functional editor with no welcome, login, or pad-selection screen.
+  - **Minimal Workspace (`PadWorkspace.tsx`)**: Full-viewport distraction-free editor (`PlainTextEditor.tsx` via `Y.Text` with keyboard-activated Find & Replace and optional line numbers; `RichTextEditor.tsx` via Tiptap + `Y.XmlFragment` + `CollaborationCursor`).
+  - **10-Section Settings (`SettingsDrawer.tsx`)**: `General` (title, canonical path, owner recovery key, anonymous identity), `Privacy & Access`, `Editor`, `Collaboration`, `Sharing`, `Version History`, `Export`, `Document Expiration`, `Appearance`, and `Danger Zone`.
 - **Backend (`server.ts`, `server/`)**: Express + HTTP + Socket.IO server on port `3000`.
-  - **Real-Time Sync (`server/collab.ts`)**: `yjs` + `y-protocols/sync` + `y-protocols/awareness` over Socket.IO rooms (`pad:<padId>`), enforcing server-side `collaborationEnabled`, `linkAccessEnabled`, and `allowEditing` (blocking write frames from read-only sockets).
+  - **Atomic Path Resolution (`server/routes.ts`, `server/db.ts`)**: `POST /api/pads/resolve` normalizes canonical paths, atomically creates unseen documents (`INSERT OR IGNORE` on `UNIQUE(canonical_path)`), and issues an `HttpOnly` owner capability cookie exclusively to the document creator's browser.
+  - **Real-Time Sync (`server/collab.ts`)**: `yjs` + `y-protocols/sync` + `y-protocols/awareness` over Socket.IO rooms (`pad:<padId>`), enforcing `visibility` (`UNLISTED`, `PUBLIC`, `PRIVATE`, `PASSWORD_PROTECTED`), `collaborationEnabled`, `linkAccessEnabled`, and `allowEditing` (blocking write frames from read-only sockets).
   - **Persistence (`server/db.ts`)**: Persistent relational storage via Node 22 `node:sqlite` (`data/openpad.db`, WAL mode, foreign keys enabled) across normalized tables matching `/prisma/schema.prisma`: `pads`, `document_updates`, `pad_snapshots`, `pad_access`, `anonymous_sessions`, and `pad_activities`.
-  - **Security (`server/security.ts`)**: High-entropy `OP-` / `CO-` secret codes stored exclusively as SHA-256 hashes (non-recoverable from database), Argon2id password hashing (`hash-wasm`), `HttpOnly; Secure; SameSite=None; Partitioned` session cookies, origin/CSRF validation, rate limiting, and HTML/URL sanitization.
+  - **Security (`server/security.ts`)**: SHA-256 hashed owner capability tokens and `OPR-` owner recovery keys, Argon2id password hashing (`hash-wasm`), `HttpOnly; Secure; SameSite=None; Partitioned` cookies, origin/CSRF validation, rate limiting, and HTML/URL sanitization.
 
 ## Multi-Instance Scale-Out Requirements (PostgreSQL + Redis + NestJS)
 
