@@ -1,0 +1,39 @@
+# Local external infrastructure stack for multi-instance OpenPad scale-out
+# (PostgreSQL + Redis). Note: The in-container runtime uses persistent SQLite
+# (node:sqlite) and in-process Socket.IO rooms so it runs natively without Docker.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: openpad-postgres
+    environment:
+      POSTGRES_USER: openpad
+      POSTGRES_PASSWORD: openpad_dev_password
+      POSTGRES_DB: openpad
+    ports:
+      - "5432:5432"
+    volumes:
+      - openpad_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openpad"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: openpad-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - openpad_redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  openpad_pgdata:
+  openpad_redis:

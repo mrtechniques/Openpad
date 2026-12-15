@@ -1,0 +1,101 @@
+// External scale-out Prisma schema matching OpenPad's normalized SQLite schema
+// Use this schema when deploying OpenPad against PostgreSQL + Redis + NestJS workers.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum EditorMode {
+  PLAIN
+  RICH
+}
+
+enum PadVisibility {
+  PUBLIC
+  UNLISTED
+  PASSWORD_PROTECTED
+}
+
+enum AccessType {
+  PASSWORD_GRANT
+  OWNER
+}
+
+model Pad {
+  id             String        @id @default(uuid())
+  slug           String        @unique
+  title          String
+  editorMode     EditorMode    @default(RICH)
+  visibility     PadVisibility @default(UNLISTED)
+  passwordHash   String?
+  ownerTokenHash String
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  expiresAt      DateTime?
+
+  yjsUpdates PadYjsUpdate[]
+  snapshots  PadSnapshot[]
+  accessList PadAccess[]
+  activities PadActivity[]
+
+  @@index([visibility, updatedAt(sort: Desc)])
+  @@index([expiresAt])
+}
+
+model PadYjsUpdate {
+  id         BigInt   @id @default(autoincrement())
+  padId      String
+  updateBlob Bytes
+  createdAt  DateTime @default(now())
+
+  pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
+
+  @@index([padId, id])
+}
+
+model PadSnapshot {
+  id          String   @id @default(uuid())
+  padId       String
+  contentText String
+  contentHtml String
+  yjsState    Bytes
+  version     Int
+  summary     String
+  createdAt   DateTime @default(now())
+
+  pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
+
+  @@unique([padId, version])
+  @@index([padId, version(sort: Desc)])
+}
+
+model PadAccess {
+  id         String     @id @default(uuid())
+  padId      String
+  tokenHash  String     @unique
+  accessType AccessType
+  expiresAt  DateTime
+  createdAt  DateTime   @default(now())
+
+  pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
+
+  @@index([padId, tokenHash])
+}
+
+model PadActivity {
+  id        String   @id @default(uuid())
+  padId     String
+  action    String
+  actorId   String
+  metadata  Json
+  createdAt DateTime @default(now())
+
+  pad Pad @relation(fields: [padId], references: [id], onDelete: Cascade)
+
+  @@index([padId, createdAt(sort: Desc)])
+}

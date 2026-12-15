@@ -1,0 +1,173 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+/* Tiptap & Collaborative Cursor Styling */
+.openpad-prosemirror {
+  outline: none;
+  min-height: 460px;
+  line-height: 1.72;
+  font-size: 1rem;
+}
+
+.openpad-prosemirror p {
+  margin-bottom: 0.85em;
+}
+
+.openpad-prosemirror h1 {
+  font-size: 1.875rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  margin-top: 1.25em;
+  margin-bottom: 0.5em;
+}
+
+.openpad-prosemirror h2 {
+  font-size: 1.4rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  margin-top: 1.15em;
+  margin-bottom: 0.45em;
+}
+
+.openpad-prosemirror h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1.35;
+  margin-top: 1em;
+  margin-bottom: 0.4em;
+}
+
+.openpad-prosemirror ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin-bottom: 0.9em;
+}
+
+.openpad-prosemirror ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin-bottom: 0.9em;
+}
+
+.openpad-prosemirror li {
+  margin-bottom: 0.25em;
+}
+
+.openpad-prosemirror blockquote {
+  padding: 0.65rem 1rem;
+  margin: 1rem 0;
+  border-radius: 0.5rem;
+  background-color: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #475569;
+  font-style: italic;
+}
+
+.dark .openpad-prosemirror blockquote {
+  background-color: #111827;
+  border-color: #1e293b;
+  color: #94a3b8;
+}
+
+.openpad-prosemirror pre {
+  font-family: var(--font-mono);
+  font-size: 0.875rem;
+  line-height: 1.6;
+  padding: 0.9rem 1.1rem;
+  border-radius: 0.5rem;
+  background-color: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  overflow-x: auto;
+  margin: 0.9rem 0;
+}
+
+.dark .openpad-prosemirror pre {
+  background-color: #0f172a;
+  border-color: #1e293b;
+  color: #e2e8f0;
+}
+
+.openpad-prosemirror code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background-color: #f1f5f9;
+  padding: 0.12rem 0.35rem;
+  border-radius: 0.25rem;
+}
+
+.dark .openpad-prosemirror code {
+  background-color: #1e293b;
+}
+
+.openpad-prosemirror pre code {
+  background-color: transparent;
+  padding: 0;
+}
+
+.openpad-prosemirror a {
+  color: #2563eb;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.dark .openpad-prosemirror a {
+  color: #60a5fa;
+}
+
+.openpad-prosemirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: #94a3b8;
+  pointer-events: none;
+  height: 0;
+}
+
+.dark .openpad-prosemirror p.is-editor-empty:first-child::before {
+  color: #475569;
+}
+
+/* Yjs Collaboration Cursor Caret */
+.collaboration-cursor__caret {
+  border-left: 2px solid #2563eb;
+  border-right: 1px solid transparent;
+  margin-left: -1px;
+  margin-right: -1px;
+  pointer-events: none;
+  position: relative;
+  word-break: normal;
+}
+
+.collaboration-cursor__label {
+  border-radius: 4px 4px 4px 0;
+  color: #ffffff;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 6px;
+  position: absolute;
+  top: -1.35em;
+  left: -1px;
+  user-select: none;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 20;
+}
